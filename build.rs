@@ -23,6 +23,9 @@ fn main() {
             "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
             manifest.display()
         );
+        // Resolve imported DLLs from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32),
+        // so a DLL planted next to the .exe is not loaded.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     } else if target.ends_with("-pc-windows-gnu") {
         embed_manifest_gnu(&manifest);
     }

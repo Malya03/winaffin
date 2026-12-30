@@ -10,7 +10,8 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, HANDLE, HWND,
+    ERROR_GEN_FAILURE, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, ERROR_TIMEOUT, HANDLE, HWND,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
 use windows_sys::Win32::System::Memory::{
@@ -180,8 +181,12 @@ fn write_remote(proc: HANDLE, mem: &RemoteMemory, data: &[u8]) -> WinResult<()> 
     }
 }
 
+/// How long the UI thread waits for the target to run the wrapper.
+const REMOTE_WAIT_MS: u32 = 1000;
+
 /// Write code into the target, flip it to RX, run it on a remote thread and
-/// return the thread's exit code (the wrapper's EAX). RAII frees the memory.
+/// return the thread's exit code (the wrapper's EAX). RAII frees the memory,
+/// except on ERROR_TIMEOUT, where the thread may still run it later.
 fn run_code(proc: HANDLE, code: &[u8]) -> WinResult<u32> {
     let mem = RemoteMemory::alloc(proc, code.len())?;
     write_remote(proc, &mem, code)?;
@@ -205,7 +210,11 @@ fn run_code(proc: HANDLE, code: &[u8]) -> WinResult<u32> {
             std::ptr::null_mut(),
         )
     })?;
-    unsafe { WaitForSingleObject(thread.get(), 5000) };
+    if unsafe { WaitForSingleObject(thread.get(), REMOTE_WAIT_MS) } != WAIT_OBJECT_0 {
+        // Freeing code a suspended thread has yet to run would crash the target.
+        std::mem::forget(mem);
+        return Err(WinError(ERROR_TIMEOUT));
+    }
 
     let mut exit = 0u32;
     if unsafe { GetExitCodeThread(thread.get(), &mut exit) } == 0 {
@@ -236,9 +245,11 @@ fn ensure_user32(proc: HANDLE, arch: TargetArch) -> WinResult<usize> {
         TargetArch::X64 => wrap_x64_loadlib(str_mem.ptr as u64, loadlib as u64),
         TargetArch::X86 => wrap_x86_loadlib(str_mem.ptr as u32, loadlib as u32),
     };
-    let ret = run_code(proc, &code[..len])?;
-    drop(str_mem);
-    if ret == 0 {
+    let ret = run_code(proc, &code[..len]);
+    if ret == Err(WinError(ERROR_TIMEOUT)) {
+        std::mem::forget(str_mem); // the late thread still reads the DLL name
+    }
+    if ret? == 0 {
         return Err(WinError(ERROR_MOD_NOT_FOUND));
     }
     pe::module_base(proc, arch, "user32.dll").ok_or(WinError(ERROR_MOD_NOT_FOUND))
@@ -252,7 +263,7 @@ pub fn set_affinity(pid: u32, hwnd: HWND, exclude: bool) -> WinResult<()> {
         | PROCESS_VM_WRITE
         | PROCESS_VM_READ;
     let proc = OwnedHandle::new(unsafe { OpenProcess(access, 0, pid) })?;
-    let arch = pe::process_arch(proc.get());
+    let arch = pe::process_arch(proc.get())?;
 
     let user32 = ensure_user32(proc.get(), arch)?;
     let rva = pe::user32_affinity_rva(arch).ok_or(WinError(ERROR_PROC_NOT_FOUND))?;
@@ -269,7 +280,7 @@ pub fn set_affinity(pid: u32, hwnd: HWND, exclude: bool) -> WinResult<()> {
     };
     // Wrapper returns SetWindowDisplayAffinity's BOOL directly in EAX.
     if run_code(proc.get(), &code[..len])? == 0 {
-        Err(WinError(ERROR_ACCESS_DENIED))
+        Err(WinError(ERROR_GEN_FAILURE))
     } else {
         Ok(())
     }

@@ -75,21 +75,12 @@ pub fn enumerate(own: HWND) -> Vec<WindowInfo> {
 
     let mut out = Vec::with_capacity(ctx.hwnds.len());
     let mut title = [0u16; 512];
-    let mut class = [0u16; 260];
     for hwnd in ctx.hwnds {
         let tn = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
         let title_s = from_wide(&title[..tn.max(0) as usize]);
 
-        let mut client_pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut client_pid) };
-
-        let cn = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-        let is_console = from_wide(&class[..cn.max(0) as usize]) == "ConsoleWindowClass";
-
-        let target_pid = if is_console {
-            console_host_pid(hwnd, client_pid).unwrap_or(client_pid)
-        } else {
-            client_pid
+        let Some((client_pid, target_pid)) = owner_pids(hwnd) else {
+            continue; // closed since EnumWindows
         };
 
         let name = process_name(client_pid).unwrap_or_else(|| format!("pid {client_pid}"));
@@ -107,12 +98,33 @@ pub fn enumerate(own: HWND) -> Vec<WindowInfo> {
     out
 }
 
+/// (process shown to the user, process to inject into); None if the window is gone.
+fn owner_pids(hwnd: HWND) -> Option<(u32, u32)> {
+    let mut client_pid = 0u32;
+    if unsafe { GetWindowThreadProcessId(hwnd, &mut client_pid) } == 0 {
+        return None;
+    }
+    let mut class = [0u16; 260];
+    let cn = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    let target_pid = if from_wide(&class[..cn.max(0) as usize]) == "ConsoleWindowClass" {
+        console_host_pid(hwnd, client_pid).unwrap_or(client_pid)
+    } else {
+        client_pid
+    };
+    Some((client_pid, target_pid))
+}
+
+/// Process to inject into for this window; None if the window is gone.
+pub fn target_pid(hwnd: HWND) -> Option<u32> {
+    owner_pids(hwnd).map(|(_, target)| target)
+}
+
 fn probe(pid: u32, hwnd: HWND) -> (TargetArch, AffinityStatus) {
     let status = affinity::read_status(hwnd);
     let arch = match OwnedHandle::new(unsafe {
         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
     }) {
-        Ok(h) => process_arch(h.get()),
+        Ok(h) => process_arch(h.get()).unwrap_or(TargetArch::X64),
         Err(_) => TargetArch::X64,
     };
     (arch, status)

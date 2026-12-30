@@ -63,6 +63,11 @@ fn main() {
         return;
     }
 
+    if pe::host_is_arm64() {
+        win32_ui::error_box("winaffin does not support Windows on ARM64.");
+        return;
+    }
+
     if let Err(e) = ui::run() {
         win32_ui::error_box(&format!("Fatal error: {e}"));
     }

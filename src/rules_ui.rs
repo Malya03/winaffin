@@ -21,6 +21,8 @@ const ID_REMOVE: u16 = 204;
 const ID_CLOSE: u16 = 205;
 const ID_LIST: u16 = 206;
 
+const PATTERN_CUE: &str = "Regex pattern, e.g. ^Private";
+
 fn scale(dpi: i32, v: i32) -> i32 {
     v * dpi / 96
 }
@@ -60,6 +62,9 @@ impl RulesDialog {
         list.insert_column(2, "Pattern", scale(dpi, 300));
         let info = StatusStrip::create(win, 0);
 
+        if settings.borrow().hide_self {
+            win32_ui::set_self_affinity(win, true);
+        }
         let dlg = RulesDialog {
             win,
             combo,
@@ -78,12 +83,23 @@ impl RulesDialog {
         for w in dlg.children() {
             w.set_font(&dlg.font);
         }
-        dlg.pattern.configure(dpi, "Regex pattern, e.g. ^Private");
+        dlg.pattern.configure(dpi, PATTERN_CUE);
         dlg.apply_theme();
         dlg.populate();
         dlg.layout();
         dlg.info.set_text("Enter a regex, pick a target, then Add.");
         dlg
+    }
+
+    fn set_dpi(&mut self, dpi: i32) {
+        self.dpi = dpi;
+        let font = Font::new(dpi, "Segoe UI", 14);
+        for w in self.children() {
+            w.set_font(&font);
+        }
+        self.font = font;
+        self.pattern.configure(dpi, PATTERN_CUE);
+        self.layout();
     }
 
     fn children(&self) -> Vec<Wnd> {
@@ -158,6 +174,8 @@ impl RulesDialog {
         if cw <= 0 {
             return;
         }
+        self.list.set_column_width(0, scale(self.dpi, 86));
+        self.list.set_column_width(1, scale(self.dpi, 90));
         let fixed = scale(self.dpi, 86 + 90);
         let pat_w = (cw - fixed).max(scale(self.dpi, 160));
         self.list.set_column_width(2, pat_w);
@@ -170,7 +188,7 @@ impl RulesDialog {
         for (i, rule) in s.rules.iter().enumerate() {
             let r = i as i32;
             self.list
-                .insert_row(r, if rule.enabled { "Yes" } else { "No" }, -1, i as isize);
+                .insert_row(r, if rule.enabled { "Yes" } else { "No" });
             self.list.set_cell(r, 1, rule.target.label());
             self.list.set_cell(r, 2, &rule.pattern);
         }
@@ -256,14 +274,14 @@ impl Handler for RulesDialog {
                 self.dark = theme::system_is_dark();
                 self.apply_theme();
             }
-            Event::Destroy => self.settings.borrow().save(),
+            Event::DpiChanged(dpi) => self.set_dpi(dpi),
             _ => {}
         }
     }
 }
 
 /// Open the modeless rules editor owned by `owner`.
-pub fn open(owner: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) {
+pub fn open(owner: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> Wnd {
     let cfg = WindowCfg {
         class_name: "WinAffinRulesWindow",
         title: "Auto-Hide Rules",
@@ -271,5 +289,5 @@ pub fn open(owner: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) {
         height: 420,
         owner: Some(owner),
     };
-    win32_ui::spawn(cfg, move |hwnd| RulesDialog::new(hwnd, settings, dark));
+    win32_ui::spawn(cfg, move |hwnd| RulesDialog::new(hwnd, settings, dark))
 }

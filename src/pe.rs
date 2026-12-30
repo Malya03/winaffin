@@ -15,9 +15,10 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE, MAX_PATH};
 use windows_sys::Win32::System::ProcessStatus::{EnumProcessModulesEx, GetModuleBaseNameW};
-use windows_sys::Win32::System::Threading::{IsWow64Process, IsWow64Process2};
+use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
-use crate::ffi::{from_wide, LIST_MODULES_32BIT, LIST_MODULES_64BIT};
+use crate::ffi::{from_wide, WinError, WinResult, LIST_MODULES_32BIT, LIST_MODULES_64BIT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetArch {
@@ -34,26 +35,27 @@ impl TargetArch {
     }
 }
 
-/// Detect a target process' bitness as seen from this x64 process.
-pub fn process_arch(proc: HANDLE) -> TargetArch {
-    // IsWow64Process2 (Win10+): process_machine == IMAGE_FILE_MACHINE_UNKNOWN (0)
-    // means the process is not running under WOW64, i.e. native x64.
-    let mut process_machine: u16 = 0;
-    let mut native_machine: u16 = 0;
-    if unsafe { IsWow64Process2(proc, &mut process_machine, &mut native_machine) } != 0 {
-        return if process_machine == 0 {
-            TargetArch::X64
-        } else {
-            TargetArch::X86
-        };
-    }
-    // Fallback for pre-Win10.
-    let mut wow64 = 0i32;
-    if unsafe { IsWow64Process(proc, &mut wow64) } != 0 && wow64 != 0 {
-        TargetArch::X86
+/// (process machine, native machine) of a process, from IsWow64Process2.
+fn machines(proc: HANDLE) -> WinResult<(u16, u16)> {
+    let (mut process, mut native) = (0u16, 0u16);
+    if unsafe { IsWow64Process2(proc, &mut process, &mut native) } == 0 {
+        Err(WinError::last())
     } else {
-        TargetArch::X64
+        Ok((process, native))
     }
+}
+
+/// Detect a target process' bitness as seen from this x64 process.
+pub fn process_arch(proc: HANDLE) -> WinResult<TargetArch> {
+    // IMAGE_FILE_MACHINE_UNKNOWN (0) means not running under WOW64, i.e. x64.
+    machines(proc).map(|(process, _)| if process == 0 { TargetArch::X64 } else { TargetArch::X86 })
+}
+
+/// On ARM64 hosts native ARM64 processes look like x64 ones, and our wrappers
+/// would crash them.
+pub fn host_is_arm64() -> bool {
+    machines(unsafe { GetCurrentProcess() })
+        .is_ok_and(|(_, native)| native == IMAGE_FILE_MACHINE_ARM64)
 }
 
 /// Live base address of a loaded module inside the target process.
@@ -215,4 +217,24 @@ pub fn kernel32_loadlibraryw_rva(arch: TargetArch) -> Option<u32> {
         TargetArch::X64 => &X64,
     };
     *cell.get_or_init(|| export_rva(arch, "kernel32.dll", "LoadLibraryW"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::{load_library, proc_by_name};
+
+    // A wrong RVA would make the wrapper call a random address in the target.
+    #[test]
+    fn export_rva_matches_loader() {
+        for (dll, func, name) in [
+            ("user32.dll", "SetWindowDisplayAffinity", &b"SetWindowDisplayAffinity\0"[..]),
+            ("kernel32.dll", "LoadLibraryW", &b"LoadLibraryW\0"[..]),
+        ] {
+            let base = load_library(dll).unwrap();
+            let rva = export_rva(TargetArch::X64, dll, func).unwrap();
+            assert_eq!(base as usize + rva as usize, proc_by_name(base, name).unwrap() as usize);
+        }
+        assert_eq!(export_rva(TargetArch::X64, "user32.dll", "NoSuchExport"), None);
+    }
 }

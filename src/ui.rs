@@ -6,13 +6,14 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_TIMEOUT, HWND};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT};
 
 use crate::affinity::{self, AffinityStatus};
+use crate::ffi::WinError;
 use crate::rules_ui;
 use crate::settings::{RuleTarget, Settings};
 use crate::theme;
@@ -23,6 +24,16 @@ use crate::win32_ui::{
 use crate::win_enum::{self, WindowInfo};
 
 const NCOLS: i32 = 6;
+/// Column titles and unscaled widths; Window and Process stretch (fit_columns).
+const COLS: [(&str, i32); NCOLS as usize] = [
+    ("Window", 240),
+    ("Process", 130),
+    ("PID", 60),
+    ("Arch", 72),
+    ("Status", 72),
+    ("HWND", 110),
+];
+const SEARCH_CUE: &str = "Filter by window title or process...";
 
 // Button ids.
 const ID_HIDE: u16 = 110;
@@ -47,8 +58,7 @@ const ID_TRAY_UNHIDE_EXIT: u16 = 131;
 const ID_TRAY_EXIT: u16 = 132;
 
 const TIMER_WATCHDOG: u32 = 1;
-const TIMER_AUTOREFRESH: u32 = 2;
-const TIMER_RULES: u32 = 3;
+const TIMER_REFRESH: u32 = 2;
 const HOTKEY_TOGGLE: i32 = 1;
 
 const BTN_LABELS: [(&str, u16); 8] = [
@@ -67,6 +77,34 @@ fn scale(dpi: i32, v: i32) -> i32 {
     v * dpi / 96
 }
 
+/// One displayed list row, kept so a refresh only touches what changed.
+#[derive(PartialEq)]
+struct Row {
+    hwnd: HWND,
+    icon: i32,
+    cells: [String; NCOLS as usize],
+}
+
+/// How often the rules tried to hide each window. Windows the user unhid are
+/// settled, so the rules leave them alone until Refresh.
+#[derive(Default)]
+struct Attempts(HashMap<isize, u8>);
+
+impl Attempts {
+    const MAX: u8 = 3;
+
+    fn due(&self, hwnd: HWND) -> bool {
+        self.0.get(&(hwnd as isize)).is_none_or(|&n| n < Self::MAX)
+    }
+    fn count(&mut self, hwnd: HWND) {
+        let n = self.0.entry(hwnd as isize).or_default();
+        *n = n.saturating_add(1);
+    }
+    fn settle(&mut self, hwnd: HWND) {
+        self.0.insert(hwnd as isize, Self::MAX);
+    }
+}
+
 pub struct App {
     main: Wnd,
     search: Edit,
@@ -82,12 +120,16 @@ pub struct App {
     icon_cache: HashMap<String, i32>,
     windows: Vec<WindowInfo>,
     filtered: Vec<usize>,
+    shown: Vec<Row>,
     managed: Vec<(u32, HWND)>,
-    attempted: HashSet<isize>,
+    attempted: Attempts,
+    /// Last failure, shown in the status strip until the next user action.
+    notice: Option<String>,
+    rules_win: Option<Wnd>,
     settings: Rc<RefCell<Settings>>,
     dpi: i32,
     dark: bool,
-    _tray: win32_ui::TrayIcon,
+    tray: win32_ui::TrayIcon,
 }
 
 impl App {
@@ -107,15 +149,7 @@ impl App {
         let chk_autorefresh = CheckBox::create(main, ID_AUTOREFRESH, "Auto-Refresh");
         let chk_rules = CheckBox::create(main, ID_RULES_TOGGLE, "Auto-Hide Rules");
 
-        let cols = [
-            ("Window", 240),
-            ("Process", 130),
-            ("PID", 60),
-            ("Arch", 72),
-            ("Status", 72),
-            ("HWND", 110),
-        ];
-        for (i, &(name, w)) in cols.iter().enumerate() {
+        for (i, &(name, w)) in COLS.iter().enumerate() {
             list.insert_column(i as i32, name, scale(dpi, w));
         }
         let imagelist = ImageList::new(dpi);
@@ -150,43 +184,87 @@ impl App {
             icon_cache: HashMap::new(),
             windows: Vec::new(),
             filtered: Vec::new(),
+            shown: Vec::new(),
             managed: Vec::new(),
-            attempted: HashSet::new(),
+            attempted: Attempts::default(),
+            notice: None,
+            rules_win: None,
             settings,
             dpi,
             dark,
-            _tray: tray,
+            tray,
         };
 
         for w in app.children() {
             w.set_font(&app.font);
         }
-        app.search
-            .configure(dpi, "Filter by window title or process...");
+        app.search.configure(dpi, SEARCH_CUE);
         app.chk_hide_self.set_checked(hide_self);
         app.chk_watchdog.set_checked(watchdog);
         app.chk_autorefresh.set_checked(autorefresh);
         app.chk_rules.set_checked(rules_on);
+
+        // Windows hidden by the copy that relaunched us (Run as Admin).
+        for hwnd in std::env::args_os().filter_map(|a| a.to_str()?.parse::<usize>().ok()) {
+            let hwnd = hwnd as HWND;
+            if affinity::read_status(hwnd) == AffinityStatus::Excluded
+                && let Some(pid) = win_enum::target_pid(hwnd)
+            {
+                app.track(pid, hwnd);
+            }
+        }
 
         app.apply_theme();
         app.refresh_sort_indicator(sort_col as i32, ascending);
         app.refresh();
         app.layout();
 
-        main.register_hotkey(HOTKEY_TOGGLE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'H' as u32);
+        app.register_hotkey();
         if hide_self {
             win32_ui::set_self_affinity(main, true);
         }
         if watchdog {
             main.set_timer(TIMER_WATCHDOG, 1000);
         }
-        if autorefresh {
-            main.set_timer(TIMER_AUTOREFRESH, 2000);
-        }
-        if rules_on {
-            main.set_timer(TIMER_RULES, 1500);
-        }
+        app.sync_refresh_timer();
         app
+    }
+
+    fn register_hotkey(&self) {
+        self.main
+            .register_hotkey(HOTKEY_TOGGLE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'H' as u32);
+    }
+
+    /// One timer serves both Auto-Refresh and the rules.
+    fn sync_refresh_timer(&self) {
+        let s = self.settings.borrow();
+        if s.auto_hide_rules_enabled {
+            self.main.set_timer(TIMER_REFRESH, 1500);
+        } else if s.auto_refresh {
+            self.main.set_timer(TIMER_REFRESH, 2000);
+        } else {
+            self.main.kill_timer(TIMER_REFRESH);
+        }
+    }
+
+    fn set_dpi(&mut self, dpi: i32) {
+        self.dpi = dpi;
+        let font = Font::new(dpi, "Segoe UI", 14);
+        for w in self.children() {
+            w.set_font(&font);
+        }
+        self.font = font;
+        self.search.configure(dpi, SEARCH_CUE);
+
+        // Icons are extracted per size, so every row gets a new one.
+        let (sel, foc) = self.capture_sel();
+        self.imagelist = ImageList::new(dpi);
+        self.list.set_image_list(&self.imagelist);
+        self.icon_cache.clear();
+        self.list.clear();
+        self.shown.clear();
+        self.fill_and_restore(&sel, foc);
+        self.layout();
     }
 
     fn children(&self) -> Vec<Wnd> {
@@ -270,21 +348,17 @@ impl App {
         if cw <= 0 {
             return;
         }
-        let fixed = scale(self.dpi, 60 + 72 + 72 + 110); // PID+Arch+Status+HWND
+        let mut fixed = 0;
+        for (i, &(_, w)) in COLS.iter().enumerate().skip(2) {
+            let w = scale(self.dpi, w);
+            self.list.set_column_width(i as i32, w);
+            fixed += w;
+        }
         let avail = (cw - fixed).max(scale(self.dpi, 210));
         let win_w = (avail * 58 / 100).max(scale(self.dpi, 120));
         let proc_w = (avail - win_w).max(scale(self.dpi, 90));
         self.list.set_column_width(0, win_w);
         self.list.set_column_width(1, proc_w);
-    }
-
-    fn icon_for(&mut self, pid: u32, name: &str) -> i32 {
-        if let Some(&idx) = self.icon_cache.get(name) {
-            return idx;
-        }
-        let idx = self.imagelist.icon_index_for_pid(pid);
-        self.icon_cache.insert(name.to_owned(), idx);
-        idx
     }
 
     fn sort_state(&self) -> (i32, bool) {
@@ -322,7 +396,7 @@ impl App {
         });
     }
 
-    fn capture_sel(&self) -> (Vec<HWND>, Option<HWND>, i32) {
+    fn capture_sel(&self) -> (Vec<HWND>, Option<HWND>) {
         let sel = self
             .list
             .selected_indices()
@@ -335,73 +409,97 @@ impl App {
             .focused_index()
             .and_then(|r| self.filtered.get(r).copied())
             .map(|i| self.windows[i].hwnd);
-        (sel, foc, self.list.top_index())
+        (sel, foc)
     }
 
-    fn fill_and_restore(&mut self, sel: &[HWND], foc: Option<HWND>, top: i32) {
+    /// Bring the list in line with `windows`, touching only cells that differ so
+    /// the periodic refresh neither flickers nor moves the scroll position.
+    fn fill_and_restore(&mut self, sel: &[HWND], foc: Option<HWND>) {
         self.compute_filtered();
-        let order = self.filtered.clone();
-        let icons: Vec<i32> = order
+        let (windows, icons, imagelist) = (&self.windows, &mut self.icon_cache, &self.imagelist);
+        let rows: Vec<Row> = self
+            .filtered
             .iter()
             .map(|&i| {
-                let pid = self.windows[i].display_pid;
-                let name = self.windows[i].name.clone();
-                self.icon_for(pid, &name)
+                let w = &windows[i];
+                let icon = match icons.get(&w.name) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = imagelist.icon_index_for_pid(w.display_pid);
+                        icons.insert(w.name.clone(), idx);
+                        idx
+                    }
+                };
+                Row {
+                    hwnd: w.hwnd,
+                    icon,
+                    cells: [
+                        w.title.clone(),
+                        w.name.clone(),
+                        w.display_pid.to_string(),
+                        w.arch.label().to_owned(),
+                        w.status.label().to_owned(),
+                        format!("0x{:X}", w.hwnd as usize),
+                    ],
+                }
             })
             .collect();
 
-        self.list.set_redraw(false);
-        self.list.clear();
-        for (row, &i) in order.iter().enumerate() {
-            let w = &self.windows[i];
-            let r = row as i32;
-            self.list.insert_row(r, &w.title, icons[row], w.hwnd as isize);
-            self.list.set_cell(r, 1, &w.name);
-            self.list.set_cell(r, 2, &w.display_pid.to_string());
-            self.list.set_cell(r, 3, w.arch.label());
-            self.list.set_cell(r, 4, w.status.label());
-            self.list.set_cell(r, 5, &format!("0x{:X}", w.hwnd as usize));
-        }
-        for (row, &i) in order.iter().enumerate() {
-            let hw = self.windows[i].hwnd;
-            let mut state = 0u32;
-            if sel.contains(&hw) {
-                state |= 0x0002; // LVIS_SELECTED
+        if rows != self.shown {
+            for (r, row) in rows.iter().enumerate() {
+                let old = self.shown.get(r);
+                if old.is_none() {
+                    self.list.insert_row(r as i32, &row.cells[0]);
+                }
+                if old.is_none_or(|o| o.icon != row.icon) {
+                    self.list.set_icon(r as i32, row.icon);
+                }
+                for (c, text) in row.cells.iter().enumerate() {
+                    if old.is_none_or(|o| o.cells[c] != *text) {
+                        self.list.set_cell(r as i32, c as i32, text);
+                    }
+                }
             }
-            if foc == Some(hw) {
-                state |= 0x0001; // LVIS_FOCUSED
+            for r in (rows.len()..self.shown.len()).rev() {
+                self.list.delete_row(r as i32);
             }
-            if state == 0x0003 {
-                self.list.select_and_focus(row);
-            } else if state != 0 {
-                self.list.set_item_state(row as isize, state, 0x0003);
+            // Selection belongs to row numbers: move it along with its windows.
+            if !rows.iter().map(|r| r.hwnd).eq(self.shown.iter().map(|r| r.hwnd)) {
+                for (r, row) in rows.iter().enumerate() {
+                    self.list
+                        .set_selection(r, sel.contains(&row.hwnd), foc == Some(row.hwnd));
+                }
             }
+            self.shown = rows;
+            self.fit_columns(); // re-fit now the scrollbar state is known
         }
-        let count = self.list.item_count();
-        if count > 0 {
-            self.list.ensure_visible(count - 1);
-            self.list.ensure_visible(top.clamp(0, count - 1));
-        }
-        self.list.set_redraw(true);
-        self.list.wnd().invalidate();
-        self.fit_columns(); // re-fit now the scrollbar state is known
-        let (col, asc) = self.sort_state();
-        self.refresh_sort_indicator(col, asc);
         self.update_status();
     }
 
-    /// Re-enumerate, rebuild (preserving selection/scroll), then apply rules.
+    /// Re-enumerate, update the list (preserving selection/scroll), then apply rules.
     fn refresh(&mut self) {
-        let (sel, foc, top) = self.capture_sel();
-        self.windows = win_enum::enumerate(self.main.raw());
-        self.fill_and_restore(&sel, foc, top);
+        self.prune();
+        self.reload();
         self.apply_rules();
     }
 
-    /// Rebuild after a filter/sort change (window set unchanged).
+    fn reload(&mut self) {
+        let (sel, foc) = self.capture_sel();
+        self.windows = win_enum::enumerate(self.main.raw());
+        self.fill_and_restore(&sel, foc);
+    }
+
+    /// Update after a filter/sort change (window set unchanged).
     fn rebuild(&mut self) {
-        let (sel, foc, top) = self.capture_sel();
-        self.fill_and_restore(&sel, foc, top);
+        let (sel, foc) = self.capture_sel();
+        self.fill_and_restore(&sel, foc);
+    }
+
+    /// Forget closed windows, so nothing is injected on their behalf.
+    fn prune(&mut self) {
+        self.managed
+            .retain(|&(pid, hwnd)| win_enum::target_pid(hwnd) == Some(pid));
+        self.attempted.0.retain(|&h, _| Wnd(h as HWND).is_alive());
     }
 
     fn update_status(&self) {
@@ -410,12 +508,17 @@ impl App {
             .iter()
             .filter(|w| w.status == AffinityStatus::Excluded)
             .count();
-        self.status.set_text(&format!(
+        let mut text = format!(
             "{} windows  |  {} hidden  |  {} shown",
             self.windows.len(),
             hidden,
             self.filtered.len()
-        ));
+        );
+        if let Some(n) = &self.notice {
+            text.push_str("  |  ");
+            text.push_str(n);
+        }
+        self.status.set_text(&text);
         let n = self.settings.borrow().active_rule_count();
         self.buttons[RULES_BTN_IDX]
             .wnd()
@@ -437,19 +540,50 @@ impl App {
         }
     }
 
-    fn apply_selected(&mut self, exclude: bool) {
-        for (pid, hwnd) in self.selected_targets() {
-            if affinity::set_affinity(pid, hwnd, exclude).is_ok() {
-                if exclude {
-                    self.track(pid, hwnd);
-                } else {
-                    self.managed.retain(|&(p, h)| !(p == pid && h == hwnd));
+    /// Hide or unhide the targets, keeping `managed` and `attempted` in step.
+    /// Returns a message for the status strip if any of them failed.
+    fn set_all(&mut self, targets: &[(u32, HWND)], exclude: bool) -> Option<String> {
+        let mut hung = Vec::new();
+        let mut failed = 0;
+        let mut last = None;
+        for &(pid, hwnd) in targets {
+            if !exclude {
+                self.attempted.settle(hwnd);
+            }
+            if hung.contains(&pid) {
+                failed += 1;
+                continue;
+            }
+            match affinity::set_affinity(pid, hwnd, exclude) {
+                Ok(()) if exclude => self.track(pid, hwnd),
+                Ok(()) => self.managed.retain(|&t| t != (pid, hwnd)),
+                Err(e) => {
+                    if e == WinError(ERROR_TIMEOUT) {
+                        // The call stays queued in the target: repeating it would
+                        // only pile up threads and block the UI again.
+                        hung.push(pid);
+                        self.managed.retain(|&t| t != (pid, hwnd));
+                        self.attempted.settle(hwnd);
+                    }
+                    failed += 1;
+                    last = Some(e);
                 }
             }
         }
-        if !exclude {
-            self.attempted.clear();
-        }
+        last.map(|e| {
+            let verb = if exclude { "hide" } else { "unhide" };
+            let hint = match e.0 {
+                ERROR_ACCESS_DENIED => ", try Run as Admin",
+                ERROR_TIMEOUT => ", the program is not responding",
+                _ => "",
+            };
+            format!("Could not {verb} {failed} window(s): {e}{hint}")
+        })
+    }
+
+    fn apply_selected(&mut self, exclude: bool) {
+        let targets = self.selected_targets();
+        self.notice = self.set_all(&targets, exclude);
         self.refresh();
     }
 
@@ -465,110 +599,80 @@ impl App {
             .filter(|w| pids.contains(&w.display_pid))
             .map(|w| (w.target_pid, w.hwnd))
             .collect();
-        for (pid, hwnd) in targets {
-            if affinity::set_affinity(pid, hwnd, true).is_ok() {
-                self.track(pid, hwnd);
-            }
-        }
+        self.notice = self.set_all(&targets, true);
         self.refresh();
     }
 
+    /// Only windows we hid: others (e.g. password managers) hide themselves.
     fn unhide_all(&mut self) {
-        let targets: Vec<(u32, HWND)> = self
-            .windows
-            .iter()
-            .filter(|w| w.status == AffinityStatus::Excluded)
-            .map(|w| (w.target_pid, w.hwnd))
-            .chain(self.managed.iter().copied())
-            .collect();
-        for (pid, hwnd) in targets {
-            let _ = affinity::set_affinity(pid, hwnd, false);
-        }
-        self.managed.clear();
-        self.attempted.clear();
-        self.refresh();
+        self.prune();
+        let targets = self.managed.clone();
+        self.notice = self.set_all(&targets, false);
     }
 
     fn toggle_foreground(&mut self) {
-        let Some((fw, pid)) = win32_ui::foreground_window() else {
+        let Some(fw) = win32_ui::foreground_window() else {
             return;
         };
         if fw.raw() == self.main.raw() {
             return;
         }
-        let (pid, exclude) = match self.windows.iter().find(|w| w.hwnd == fw.raw()) {
-            Some(w) => (w.target_pid, w.status != AffinityStatus::Excluded),
-            None => (pid, affinity::read_status(fw.raw()) != AffinityStatus::Excluded),
+        let Some(pid) = win_enum::target_pid(fw.raw()) else {
+            return;
         };
-        if affinity::set_affinity(pid, fw.raw(), exclude).is_ok() {
-            if exclude {
-                self.track(pid, fw.raw());
-            } else {
-                self.managed.retain(|&(_, h)| h != fw.raw());
-            }
-        }
+        let exclude = affinity::read_status(fw.raw()) != AffinityStatus::Excluded;
+        self.notice = self.set_all(&[(pid, fw.raw())], exclude);
         self.refresh();
     }
 
     fn watchdog_tick(&mut self) {
-        for (pid, hwnd) in self.managed.clone() {
-            if affinity::read_status(hwnd) != AffinityStatus::Excluded {
-                let _ = affinity::set_affinity(pid, hwnd, true);
-            }
+        self.prune();
+        let reset: Vec<(u32, HWND)> = self
+            .managed
+            .iter()
+            .copied()
+            .filter(|&(_, hwnd)| affinity::read_status(hwnd) != AffinityStatus::Excluded)
+            .collect();
+        if let Some(n) = self.set_all(&reset, true) {
+            self.notice = Some(n);
+            self.update_status();
         }
     }
 
-    /// Hide newly-seen windows matching an enabled rule (once per window until
-    /// Refresh/Unhide clears the attempt set, so elevated targets aren't spammed).
+    /// Hide windows matching an enabled rule. Each window gets a few tries, so a
+    /// failure is retried but elevated targets aren't spammed.
     fn apply_rules(&mut self) {
         if !self.settings.borrow().auto_hide_rules_enabled {
             return;
         }
-        let candidates: Vec<(u32, HWND, String, String)> = self
-            .windows
-            .iter()
-            .filter(|w| w.status == AffinityStatus::Normal)
-            .map(|w| (w.target_pid, w.hwnd, w.title.clone(), w.name.clone()))
-            .collect();
-
-        let mut to_hide = Vec::new();
-        {
+        let to_hide: Vec<(u32, HWND)> = {
             let mut s = self.settings.borrow_mut();
-            for (pid, hwnd, title, name) in &candidates {
-                if self.attempted.contains(&(*hwnd as isize)) {
-                    continue;
-                }
-                let mut matched = false;
-                for rule in s.rules.iter_mut().filter(|r| r.enabled) {
-                    let hay = match rule.target {
-                        RuleTarget::Window => title,
-                        RuleTarget::Process => name,
-                    };
-                    if let Some(re) = rule.regex() {
-                        if re.is_match(hay) {
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-                if matched {
-                    to_hide.push((*pid, *hwnd));
-                }
-            }
-        }
+            self.windows
+                .iter()
+                .filter(|w| w.status == AffinityStatus::Normal && self.attempted.due(w.hwnd))
+                .filter(|w| {
+                    s.rules.iter_mut().filter(|r| r.enabled).any(|rule| {
+                        let hay = match rule.target {
+                            RuleTarget::Window => &w.title,
+                            RuleTarget::Process => &w.name,
+                        };
+                        rule.regex().is_some_and(|re| re.is_match(hay))
+                    })
+                })
+                .map(|w| (w.target_pid, w.hwnd))
+                .collect()
+        };
         if to_hide.is_empty() {
             return;
         }
-        for (pid, hwnd) in to_hide {
-            self.attempted.insert(hwnd as isize);
-            if affinity::set_affinity(pid, hwnd, true).is_ok() {
-                self.track(pid, hwnd);
-            }
+        for &(_, hwnd) in &to_hide {
+            self.attempted.count(hwnd);
+        }
+        if let Some(n) = self.set_all(&to_hide, true) {
+            self.notice = Some(n);
         }
         // Reflect the new hidden states (without recursing into apply_rules).
-        let (sel, foc, top) = self.capture_sel();
-        self.windows = win_enum::enumerate(self.main.raw());
-        self.fill_and_restore(&sel, foc, top);
+        self.reload();
     }
 
     fn on_column_click(&mut self, col: i32) {
@@ -585,6 +689,8 @@ impl App {
             }
         }
         self.settings.borrow().save();
+        let (col, ascending) = self.sort_state();
+        self.refresh_sort_indicator(col, ascending);
         self.rebuild();
     }
 
@@ -602,20 +708,44 @@ impl App {
             ID_HIDE => self.apply_selected(true),
             ID_UNHIDE => self.apply_selected(false),
             ID_HIDE_PROC => self.hide_process(),
-            ID_UNHIDE_ALL => self.unhide_all(),
-            ID_REFRESH => {
-                self.attempted.clear();
+            ID_UNHIDE_ALL => {
+                self.unhide_all();
                 self.refresh();
             }
-            ID_RUNAS => win32_ui::run_as_admin(),
+            ID_REFRESH => {
+                self.attempted.0.clear();
+                self.notice = None;
+                self.refresh();
+            }
+            ID_RUNAS => {
+                // The new copy takes over the hotkey and the windows we hid.
+                self.main.unregister_hotkey(HOTKEY_TOGGLE);
+                let hidden: Vec<String> = self
+                    .managed
+                    .iter()
+                    .map(|&(_, hwnd)| (hwnd as usize).to_string())
+                    .collect();
+                if win32_ui::run_as_admin(&hidden.join(" ")) {
+                    self.main.destroy();
+                } else {
+                    self.register_hotkey();
+                }
+            }
             ID_HIDE_TRAY => self.main.show(false),
             ID_RULES => {
-                self.attempted.clear();
-                rules_ui::open(self.main, self.settings.clone(), self.dark);
+                if let Some(w) = self.rules_win.filter(|w| w.is_alive()) {
+                    w.focus();
+                } else {
+                    self.rules_win =
+                        Some(rules_ui::open(self.main, self.settings.clone(), self.dark));
+                }
             }
             ID_HIDE_SELF => {
                 let on = self.chk_hide_self.is_checked();
                 win32_ui::set_self_affinity(self.main, on);
+                if let Some(w) = self.rules_win {
+                    win32_ui::set_self_affinity(w, on);
+                }
                 self.set_toggle(|s, v| s.hide_self = v, on);
             }
             ID_WATCHDOG => {
@@ -629,28 +759,26 @@ impl App {
             }
             ID_AUTOREFRESH => {
                 let on = self.chk_autorefresh.is_checked();
-                if on {
-                    self.main.set_timer(TIMER_AUTOREFRESH, 2000);
-                } else {
-                    self.main.kill_timer(TIMER_AUTOREFRESH);
-                }
                 self.set_toggle(|s, v| s.auto_refresh = v, on);
+                self.sync_refresh_timer();
             }
             ID_RULES_TOGGLE => {
                 let on = self.chk_rules.is_checked();
-                if on {
-                    self.main.set_timer(TIMER_RULES, 1500);
-                } else {
-                    self.main.kill_timer(TIMER_RULES);
-                }
                 self.set_toggle(|s, v| s.auto_hide_rules_enabled = v, on);
-                self.attempted.clear();
+                self.sync_refresh_timer();
+                self.attempted.0.clear();
                 self.refresh();
             }
             ID_TRAY_RESTORE => self.main.focus(),
             ID_TRAY_UNHIDE_EXIT => {
+                // No refresh before exit: the rules could hide a new window.
                 self.unhide_all();
-                self.main.destroy();
+                if self.notice.is_none() {
+                    self.main.destroy();
+                } else {
+                    self.refresh();
+                    self.main.focus(); // some windows are still hidden: show why
+                }
             }
             ID_TRAY_EXIT => self.main.destroy(),
             _ => {}
@@ -669,7 +797,7 @@ impl Handler for App {
             Event::Command(id) => self.on_command(id),
             Event::ColumnClick(col) => self.on_column_click(col),
             Event::Timer(TIMER_WATCHDOG) => self.watchdog_tick(),
-            Event::Timer(TIMER_AUTOREFRESH) | Event::Timer(TIMER_RULES) => self.refresh(),
+            Event::Timer(TIMER_REFRESH) => self.refresh(),
             Event::Timer(_) => {}
             Event::Hotkey => self.toggle_foreground(),
             Event::TrayLeft => self.main.focus(),
@@ -687,11 +815,9 @@ impl Handler for App {
                 self.dark = theme::system_is_dark();
                 self.apply_theme();
             }
-            Event::Close => {}
-            Event::Destroy => {
-                self.main.unregister_hotkey(HOTKEY_TOGGLE);
-                self.settings.borrow().save();
-            }
+            Event::DpiChanged(dpi) => self.set_dpi(dpi),
+            Event::TaskbarCreated => self.tray.add(),
+            Event::Destroy => self.main.unregister_hotkey(HOTKEY_TOGGLE),
         }
     }
 }
@@ -719,9 +845,30 @@ pub fn run() -> crate::ffi::WinResult<()> {
         height: 580,
         owner: None,
     };
-    let s = settings.clone();
-    win32_ui::spawn(cfg, move |hwnd| App::new(hwnd, s));
+    win32_ui::spawn(cfg, move |hwnd| App::new(hwnd, settings));
     win32_ui::pump();
-    settings.borrow().save();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Rules used to re-hide a window right after the user unhid it.
+    #[test]
+    fn rules_leave_settled_windows_alone() {
+        let (a, b) = (0x10 as HWND, 0x20 as HWND);
+        let mut at = Attempts::default();
+        assert!(at.due(a));
+        at.settle(a);
+        assert!(!at.due(a) && at.due(b));
+        at.count(a);
+        assert!(!at.due(a));
+
+        for _ in 0..Attempts::MAX {
+            assert!(at.due(b));
+            at.count(b);
+        }
+        assert!(!at.due(b));
+    }
 }

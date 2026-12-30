@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use windows_sys::core::{PCSTR, PWSTR};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HMODULE};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath};
 
 // Small constants kept local so feature churn in windows-sys cannot break us.
@@ -91,10 +93,10 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 
 // --- dynamic resolution ---
 
-/// Load a system DLL (0 flags = default search order).
+/// Load a DLL from System32 only, never from the .exe's own folder.
 pub fn load_library(name: &str) -> Option<HMODULE> {
     let w = wide(name);
-    let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), 0) };
+    let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     (!h.is_null()).then_some(h)
 }
 

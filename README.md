@@ -25,7 +25,7 @@ result is a single self-contained `.exe`.
   pretty JSON at `%APPDATA%\winaffin\settings.json` and re-applied automatically.
 - **Watchdog** — periodically re-applies affinity so windows stay hidden if they recreate or
   reset their capture state.
-- **Global hotkey** `Ctrl+Shift+H` to toggle the main window to/from the foreground.
+- **Global hotkey** `Ctrl+Shift+H` to hide / unhide the window you are currently using.
 - **System tray** — minimize to the notification area and restore from it.
 - **Automatic Light/Dark theme sync** — follows the Windows app theme live
   (`WM_SETTINGCHANGE` / `SetWindowTheme`).
@@ -39,6 +39,7 @@ result is a single self-contained `.exe`.
   refuses to run below build 19041.
 - **Administrator rights are required to hide elevated windows.** A non-elevated winaffin
   cannot inject into a higher-integrity process; use the in-app **Run as Admin** action.
+- **Windows on ARM64 is not supported**; winaffin refuses to run there.
 - **This is not an anti-cheat / DRM bypass.** It does **not** defeat kernel-mode anti-cheat,
   PPL-protected processes, or hardware-overlay capture. It simply asks DWM to exclude a window
   from the normal capture path.
@@ -82,10 +83,13 @@ cargo test
 1. Launch `winaffin.exe` (run elevated to manage elevated windows).
 2. Select one or more windows in the list and click **Hide** (or **Hide Process**).
    Hidden windows show `Hidden` in the **Status** column.
-3. **Unhide** / **Unhide All** restores normal capture.
+3. **Unhide** restores normal capture for the selected windows, **Unhide All** for every window
+   hidden since winaffin started. Windows that other programs hide themselves are left alone.
+   Auto-hide rules skip a window you unhid until you press **Refresh**.
 4. Use **Auto-Hide Rules** to add regex rules that hide matching windows automatically, and
    **Watchdog** to keep them hidden over time.
-5. Press `Ctrl+Shift+H` to toggle the main window, or send it to the tray with **Hide to Tray**.
+5. Press `Ctrl+Shift+H` to hide or unhide the active window. **Hide to Tray** sends winaffin to the
+   tray; click its icon to bring it back.
 
 ## License
 

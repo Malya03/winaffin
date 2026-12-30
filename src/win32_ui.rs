@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -28,13 +29,13 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Controls::{
-    ImageList_Create, ImageList_ReplaceIcon, SetWindowTheme,
+    ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon, SetWindowTheme, I_IMAGENONE,
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
     CDRF_SKIPDEFAULT,
     DRAWITEMSTRUCT, HDITEMW, HDI_TEXT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK, LVCF_SUBITEM,
-    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVIS_FOCUSED,
-    LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMCOUNT,
-    LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
+    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVIS_FOCUSED,
+    LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETCOLUMNWIDTH, LVM_GETHEADER,
+    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
     LVM_SETCOLUMNWIDTH, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_FOCUSED, LVNI_SELECTED,
     LVN_COLUMNCLICK, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVSIL_SMALL, NMCUSTOMDRAW, NMHDR,
@@ -48,17 +49,20 @@ use windows_sys::Win32::UI::Shell::{
     NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetClassNameW, GetClientRect,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetAncestor, GetClassNameW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, KillTimer, LoadCursorW,
-    LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW,
+    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsIconic, IsWindow, KillTimer, LoadCursorW,
+    LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
     SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, BS_OWNERDRAW, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT, ES_AUTOHSCROLL, GCLP_HBRBACKGROUND,
-    GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK, MF_STRING, MSG, SW_HIDE, SW_SHOW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, BN_CLICKED, BN_DOUBLECLICKED,
+    BS_OWNERDRAW, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT,
+    GCLP_HBRBACKGROUND,
+    GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK, MF_STRING, MSG, MSGFLT_ALLOW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
     WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
     WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -156,7 +160,8 @@ pub enum Event {
     TrayLeft,
     TrayRight,
     ThemeChanged,
-    Close,
+    DpiChanged(i32),
+    TaskbarCreated,
     Destroy,
 }
 
@@ -204,7 +209,11 @@ impl Wnd {
         let n = unsafe { GetWindowTextW(self.0, buf.as_mut_ptr(), buf.len() as i32) };
         from_wide(&buf[..n.max(0) as usize])
     }
+    /// No-op when the text is already `s`, so periodic updates don't repaint.
     pub fn set_text(self, s: &str) {
+        if self.text() == s {
+            return;
+        }
         with_wide_str(s, |p| unsafe { SetWindowTextW(self.0, p) });
     }
     pub fn move_to(self, x: i32, y: i32, w: i32, h: i32) {
@@ -221,9 +230,13 @@ impl Wnd {
     }
     pub fn focus(self) {
         unsafe {
-            ShowWindow(self.0, SW_SHOW);
+            let cmd = if IsIconic(self.0) != 0 { SW_RESTORE } else { SW_SHOW };
+            ShowWindow(self.0, cmd);
             SetForegroundWindow(self.0);
         }
+    }
+    pub fn is_alive(self) -> bool {
+        unsafe { IsWindow(self.0) != 0 }
     }
     pub fn set_font(self, font: &Font) {
         self.send(WM_SETFONT, font.0 as WPARAM, 1);
@@ -510,8 +523,10 @@ impl StatusStrip {
         ))
     }
     pub fn set_text(self, s: &str) {
-        self.0.set_text(s);
-        self.0.invalidate();
+        if self.0.text() != s {
+            self.0.set_text(s);
+            self.0.invalidate();
+        }
     }
 }
 
@@ -566,9 +581,14 @@ impl ListView {
         refdata as *mut HeaderState
     }
 
+    /// The list owns its current image list; free the one it replaces.
     pub fn set_image_list(self, il: &ImageList) {
-        self.0
+        let old = self
+            .0
             .send(LVM_SETIMAGELIST, LVSIL_SMALL as WPARAM, il.0 as LPARAM);
+        if old != 0 {
+            unsafe { ImageList_Destroy(old as HIMAGELIST) };
+        }
     }
     pub fn set_redraw(self, on: bool) {
         self.0.send(WM_SETREDRAW, on as WPARAM, 0);
@@ -587,25 +607,37 @@ impl ListView {
                 .send(LVM_INSERTCOLUMNW, idx as WPARAM, &col as *const LVCOLUMNW as LPARAM);
         });
     }
+    /// No-op when unchanged: setting a width always repaints the list.
     pub fn set_column_width(self, col: i32, width: i32) {
-        self.0
-            .send(LVM_SETCOLUMNWIDTH, col as WPARAM, width.max(0) as LPARAM);
+        let width = width.max(0) as LPARAM;
+        if self.0.send(LVM_GETCOLUMNWIDTH, col as WPARAM, 0) != width {
+            self.0.send(LVM_SETCOLUMNWIDTH, col as WPARAM, width);
+        }
     }
     /// Client width of the list itself; excludes the vertical scrollbar when
     /// one is shown (GetClientRect semantics).
     pub fn client_width(self) -> i32 {
         self.0.client_size().0
     }
-    pub fn insert_row(self, row: i32, text: &str, image: i32, lparam: isize) {
+    pub fn insert_row(self, row: i32, text: &str) {
         with_wide_str(text, |p| {
             let mut it: LVITEMW = unsafe { std::mem::zeroed() };
-            it.mask = LVIF_TEXT | LVIF_PARAM | if image >= 0 { LVIF_IMAGE } else { 0 };
+            it.mask = LVIF_TEXT;
             it.iItem = row;
             it.pszText = p as *mut u16;
-            it.iImage = image;
-            it.lParam = lparam;
             self.0.send(LVM_INSERTITEMW, 0, &it as *const LVITEMW as LPARAM);
         });
+    }
+    pub fn delete_row(self, row: i32) {
+        self.0.send(LVM_DELETEITEM, row as WPARAM, 0);
+    }
+    /// Set a row's icon; a negative index means none.
+    pub fn set_icon(self, row: i32, image: i32) {
+        let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+        it.mask = LVIF_IMAGE;
+        it.iItem = row;
+        it.iImage = if image < 0 { I_IMAGENONE } else { image };
+        self.0.send(LVM_SETITEMW, 0, &it as *const LVITEMW as LPARAM);
     }
     pub fn set_cell(self, row: i32, col: i32, text: &str) {
         with_wide_str(text, |p| {
@@ -616,9 +648,6 @@ impl ListView {
             it.pszText = p as *mut u16;
             self.0.send(LVM_SETITEMW, 0, &it as *const LVITEMW as LPARAM);
         });
-    }
-    pub fn item_count(self) -> i32 {
-        self.0.send(LVM_GETITEMCOUNT, 0, 0) as i32
     }
     pub fn selected_indices(self) -> Vec<usize> {
         let mut out = Vec::new();
@@ -636,25 +665,12 @@ impl ListView {
         let i = self.0.send(LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as LPARAM);
         (i != -1).then_some(i as usize)
     }
-    pub fn set_item_state(self, item: isize, state: u32, mask: u32) {
+    pub fn set_selection(self, row: usize, selected: bool, focused: bool) {
         let mut it: LVITEMW = unsafe { std::mem::zeroed() };
-        it.state = state;
-        it.stateMask = mask;
+        it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        it.state = if selected { LVIS_SELECTED } else { 0 } | if focused { LVIS_FOCUSED } else { 0 };
         self.0
-            .send(LVM_SETITEMSTATE, item as WPARAM, &it as *const LVITEMW as LPARAM);
-    }
-    pub fn select_and_focus(self, row: usize) {
-        self.set_item_state(
-            row as isize,
-            LVIS_SELECTED | LVIS_FOCUSED,
-            LVIS_SELECTED | LVIS_FOCUSED,
-        );
-    }
-    pub fn top_index(self) -> i32 {
-        self.0.send(LVM_GETTOPINDEX, 0, 0) as i32
-    }
-    pub fn ensure_visible(self, row: i32) {
-        self.0.send(LVM_ENSUREVISIBLE, row as WPARAM, 0);
+            .send(LVM_SETITEMSTATE, row, &it as *const LVITEMW as LPARAM);
     }
 
     /// Apply list background/text colors. The list and its header carry no
@@ -699,18 +715,35 @@ impl ListView {
 
 // --- tray icon ---
 
+/// Broadcast by Explorer when it (re)creates the taskbar, losing all icons.
+fn taskbar_created() -> u32 {
+    static MSG_ID: OnceLock<u32> = OnceLock::new();
+    *MSG_ID.get_or_init(|| {
+        with_wide_str("TaskbarCreated", |p| unsafe { RegisterWindowMessageW(p) })
+    })
+}
+
 pub struct TrayIcon {
     owner: HWND,
+    tip: &'static str,
 }
 
 impl TrayIcon {
-    pub fn new(owner: Wnd, tip: &str) -> TrayIcon {
-        let mut nid = tray_data(owner.0);
-        let w = wide(tip);
+    pub fn new(owner: Wnd, tip: &'static str) -> TrayIcon {
+        // Without this an elevated winaffin never gets Explorer's broadcast.
+        unsafe {
+            ChangeWindowMessageFilterEx(owner.0, taskbar_created(), MSGFLT_ALLOW, null_mut())
+        };
+        let tray = TrayIcon { owner: owner.0, tip };
+        tray.add();
+        tray
+    }
+    pub fn add(&self) {
+        let mut nid = tray_data(self.owner);
+        let w = wide(self.tip);
         let n = w.len().min(nid.szTip.len());
         nid.szTip[..n].copy_from_slice(&w[..n]);
         unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-        TrayIcon { owner: owner.0 }
     }
 }
 
@@ -809,6 +842,19 @@ fn polyline(hdc: HDC, pts: &[POINT], color: u32, width: i32) {
     }
 }
 
+fn draw_focus(dis: &DRAWITEMSTRUCT, inset: i32) {
+    if dis.itemState & ODS_FOCUS != 0 {
+        let rc = dis.rcItem;
+        let fr = RECT {
+            left: rc.left + inset,
+            top: rc.top + inset,
+            right: rc.right - inset,
+            bottom: rc.bottom - inset,
+        };
+        unsafe { DrawFocusRect(dis.hDC, &fr) };
+    }
+}
+
 fn draw_push_button(dis: &DRAWITEMSTRUCT, theme: Theme) {
     let pressed = dis.itemState & ODS_SELECTED != 0;
     let face = if pressed { theme.btn_pressed } else { theme.btn_face };
@@ -823,6 +869,7 @@ fn draw_push_button(dis: &DRAWITEMSTRUCT, theme: Theme) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         control_font(dis.hwndItem),
     );
+    draw_focus(dis, 3);
 }
 
 fn draw_checkbox(dis: &DRAWITEMSTRUCT, theme: Theme, checked: bool) {
@@ -864,15 +911,7 @@ fn draw_checkbox(dis: &DRAWITEMSTRUCT, theme: Theme, checked: bool) {
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         control_font(dis.hwndItem),
     );
-    if dis.itemState & ODS_FOCUS != 0 {
-        let fr = RECT {
-            left: rc.left + 1,
-            top: rc.top + 1,
-            right: rc.right - 1,
-            bottom: rc.bottom - 1,
-        };
-        unsafe { DrawFocusRect(dis.hDC, &fr) };
-    }
+    draw_focus(dis, 1);
 }
 
 fn draw_status(dis: &DRAWITEMSTRUCT, theme: Theme) {
@@ -1022,6 +1061,11 @@ fn handler_ref<'a, H: Handler>(hwnd: HWND) -> Option<&'a mut H> {
 extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
+            // Clicks and text edits only; Edit also reports focus and pre-paint.
+            let code = (wp >> 16) as u32 & 0xFFFF;
+            if !matches!(code, BN_CLICKED | BN_DOUBLECLICKED | EN_CHANGE) {
+                return 0;
+            }
             let id = (wp & 0xFFFF) as u16;
             let ctl = lp as HWND;
             if !ctl.is_null() && ud(ctl) & TAG_CHECKBOX != 0 {
@@ -1130,11 +1174,18 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
-        WM_CLOSE => {
+        WM_DPICHANGED => {
             if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::Close);
+                h.on_event(Event::DpiChanged((wp & 0xFFFF) as i32));
             }
-            unsafe { DestroyWindow(hwnd) };
+            let rc = unsafe { &*(lp as *const RECT) };
+            Wnd(hwnd).move_to(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
+            0
+        }
+        m if m == taskbar_created() => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                h.on_event(Event::TaskbarCreated);
+            }
             0
         }
         WM_DESTROY => {
@@ -1218,6 +1269,19 @@ pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> Wnd {
             null(),
         )
     };
+    // The monitor, and so the DPI, is only known once the window exists.
+    let dpi = dpi_for(Wnd(hwnd));
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            cfg.width * dpi / 96,
+            cfg.height * dpi / 96,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
     let boxed = Box::into_raw(Box::new(build(Wnd(hwnd)))) as isize;
     set_ud(hwnd, boxed);
     unsafe {
@@ -1232,8 +1296,12 @@ pub fn pump() {
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         unsafe {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            // IsDialogMessageW gives our plain windows Tab / arrow-key navigation.
+            let root = GetAncestor(msg.hwnd, GA_ROOT);
+            if root.is_null() || IsDialogMessageW(root, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 }
@@ -1246,15 +1314,19 @@ pub fn error_box(text: &str) {
     });
 }
 
-pub fn run_as_admin() {
+/// Start an elevated copy with `args`; false if it failed or UAC was declined.
+pub fn run_as_admin(args: &str) -> bool {
     let mut path = [0u16; 260];
     let n = unsafe { GetModuleFileNameW(null_mut(), path.as_mut_ptr(), path.len() as u32) };
     if n == 0 {
-        return;
+        return false;
     }
-    with_wide_str("runas", |verb| unsafe {
-        ShellExecuteW(null_mut(), verb, path.as_ptr(), null(), null(), SW_SHOW)
+    let ret = with_wide_str("runas", |verb| {
+        with_wide_str(args, |args| unsafe {
+            ShellExecuteW(null_mut(), verb, path.as_ptr(), args, null(), SW_SHOW)
+        })
     });
+    ret as isize > 32
 }
 
 /// DPI for a window (fallback 96).
@@ -1263,15 +1335,9 @@ pub fn dpi_for(w: Wnd) -> i32 {
     if d == 0 { 96 } else { d }
 }
 
-/// Foreground window not owned by us, with its owning pid.
-pub fn foreground_window() -> Option<(Wnd, u32)> {
+pub fn foreground_window() -> Option<Wnd> {
     let fw = unsafe { GetForegroundWindow() };
-    if fw.is_null() {
-        return None;
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(fw, &mut pid) };
-    Some((Wnd(fw), pid))
+    (!fw.is_null()).then_some(Wnd(fw))
 }
 
 /// Set our own window's display affinity (hide-self toggle).
