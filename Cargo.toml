@@ -2,8 +2,12 @@
 name = "winaffin"
 version = "0.2.0"
 edition = "2024"
-description = "Window Capture Privacy Utility"
-license = "MIT"
+description = "Minimal native Rust Win32 GUI utility to exclude selected windows from screen capture via SetWindowDisplayAffinity"
+license = "GPL-3.0-only"
+authors = ["nixea <nixea@ixylab.com>", "Malya_03", "Gemini", "Claude"]
+readme = "README.md"
+homepage = "https://github.com/Malya03/winaffin"
+repository = "https://github.com/Malya03/winaffin"
 
 [[bin]]
 name = "winaffin"

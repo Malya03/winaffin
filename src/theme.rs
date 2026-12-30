@@ -22,6 +22,8 @@ pub struct Palette {
     pub btn_face: u32,
     pub btn_pressed: u32,
     pub btn_border: u32,
+    pub sel_bg: u32,
+    pub sel_text: u32,
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -33,6 +35,8 @@ pub fn palette(dark: bool) -> Palette {
             btn_face: rgb(55, 55, 58),
             btn_pressed: rgb(80, 80, 84),
             btn_border: rgb(90, 90, 94),
+            sel_bg: rgb(38, 79, 120),
+            sel_text: rgb(255, 255, 255),
         }
     } else {
         Palette {
@@ -42,6 +46,8 @@ pub fn palette(dark: bool) -> Palette {
             btn_face: rgb(225, 225, 225),
             btn_pressed: rgb(200, 200, 200),
             btn_border: rgb(160, 160, 160),
+            sel_bg: rgb(0, 120, 215),
+            sel_text: rgb(255, 255, 255),
         }
     }
 }

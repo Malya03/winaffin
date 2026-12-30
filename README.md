@@ -1,0 +1,98 @@
+# winaffin
+
+**Window Capture Privacy Utility** — a minimal, native Rust Win32 GUI that excludes
+selected windows from screen capture via `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`.
+Hidden windows stay fully visible and usable on your own screen but turn into a blank
+region for screen recorders, screen-sharing apps, and the `PrintScreen`/Snipping path.
+
+Built directly on the Win32 API through [`windows-sys`](https://crates.io/crates/windows-sys) —
+no UI framework, no runtime, no extra DLLs. The MSVC build links the CRT statically, so the
+result is a single self-contained `.exe`.
+
+## Features
+
+- **Hide / unhide any top-level window** via `WDA_EXCLUDEFROMCAPTURE`. Affinity is set
+  *cross-process* by injecting a tiny single-purpose machine-code wrapper that calls
+  `SetWindowDisplayAffinity` in the target, so it works on windows owned by other processes.
+- **x64 and WOW64 (x86) targets** — separate wrappers are generated for 64-bit and 32-bit
+  target processes.
+- **`LoadLibraryW("user32.dll")` fallback** — if the target has not loaded `user32.dll`,
+  the wrapper loads it before resolving the call.
+- **Classic console support** — windows of class `ConsoleWindowClass` are resolved to the
+  owning `conhost.exe` so consoles can be hidden too.
+- **Hide by process** — hide every visible window of a selected process at once.
+- **Regex auto-hide rules** — match windows by title or process name; rules are persisted as
+  pretty JSON at `%APPDATA%\winaffin\settings.json` and re-applied automatically.
+- **Watchdog** — periodically re-applies affinity so windows stay hidden if they recreate or
+  reset their capture state.
+- **Global hotkey** `Ctrl+Shift+H` to toggle the main window to/from the foreground.
+- **System tray** — minimize to the notification area and restore from it.
+- **Automatic Light/Dark theme sync** — follows the Windows app theme live
+  (`WM_SETTINGCHANGE` / `SetWindowTheme`).
+- **DPI-aware** — Per-Monitor-V2 awareness with a layout that scales to the window's DPI.
+- **Filter box** to quickly narrow the window list by title or process.
+
+## Requirements & limitations
+
+- **Windows 10 version 2004 (build 19041) or newer, or Windows 11**, with the Desktop Window
+  Manager (DWM) running. `WDA_EXCLUDEFROMCAPTURE` does not exist on older builds; winaffin
+  refuses to run below build 19041.
+- **Administrator rights are required to hide elevated windows.** A non-elevated winaffin
+  cannot inject into a higher-integrity process; use the in-app **Run as Admin** action.
+- **This is not an anti-cheat / DRM bypass.** It does **not** defeat kernel-mode anti-cheat,
+  PPL-protected processes, or hardware-overlay capture. It simply asks DWM to exclude a window
+  from the normal capture path.
+- Provided **WITHOUT ANY WARRANTY**; see the [License](#license).
+
+## Build
+
+### Windows (native, MSVC)
+
+```bash
+cargo build --release
+```
+
+A static-CRT MSVC build is configured in `.cargo/config.toml`
+(`-C target-feature=+crt-static`), producing a single self-contained
+`target\release\winaffin.exe`.
+
+### Cross-compiling from Linux
+
+Using [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin) for the MSVC target
+(matches the native static-CRT build):
+
+```bash
+cargo xwin build --release --target x86_64-pc-windows-msvc
+```
+
+A GNU target also works for quick checks:
+
+```bash
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+### Tests
+
+```bash
+cargo test
+```
+
+## Usage
+
+1. Launch `winaffin.exe` (run elevated to manage elevated windows).
+2. Select one or more windows in the list and click **Hide** (or **Hide Process**).
+   Hidden windows show `Hidden` in the **Status** column.
+3. **Unhide** / **Unhide All** restores normal capture.
+4. Use **Auto-Hide Rules** to add regex rules that hide matching windows automatically, and
+   **Watchdog** to keep them hidden over time.
+5. Press `Ctrl+Shift+H` to toggle the main window, or send it to the tray with **Hide to Tray**.
+
+## License
+
+Licensed under the **GNU General Public License v3.0 (GPL-3.0-only)**.
+See the [`LICENSE`](LICENSE) file for the full text.
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, version 3. It is
+distributed in the hope that it will be useful, but **WITHOUT ANY WARRANTY**; without even the
+implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.

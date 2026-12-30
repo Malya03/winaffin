@@ -116,23 +116,30 @@ impl RulesDialog {
         let (w, h) = self.win.client_size();
         let m = scale(self.dpi, 8);
         let gap = scale(self.dpi, 6);
-        let row = scale(self.dpi, 26);
         let combo_w = scale(self.dpi, 110);
         let add_w = scale(self.dpi, 70);
 
-        let mut y = m;
-        self.combo.wnd().move_to(m, y, combo_w, scale(self.dpi, 200));
+        let row_y = m;
+        self.combo.wnd().move_to(m, row_y, combo_w, scale(self.dpi, 200));
+        // ComboBox, Pattern edit and Add button share one top edge and height
+        // (the ComboBox's auto-sized field height); the edit's WS_EX_CLIENTEDGE
+        // themed border then lines up with the ComboBox border.
+        let row_h = self
+            .combo
+            .wnd()
+            .window_height()
+            .clamp(scale(self.dpi, 20), scale(self.dpi, 32));
         let pat_x = m + combo_w + gap;
         let pat_w = w - pat_x - add_w - 2 * gap - m;
-        self.pattern.wnd().move_to(pat_x + 1, y, pat_w - 2, row - 4);
-        self.add_btn.wnd().move_to(w - m - add_w, y, add_w, row);
-        y += row + m;
+        self.pattern.wnd().move_to(pat_x, row_y, pat_w, row_h);
+        self.add_btn.wnd().move_to(w - m - add_w, row_y, add_w, row_h);
+        let mut y = row_y + row_h + m;
 
         let info_h = scale(self.dpi, 20);
         self.info.wnd().move_to(0, y, w, info_h);
         y += info_h + m;
 
-        let btn_h = row;
+        let btn_h = scale(self.dpi, 26);
         let list_bottom = h - m - btn_h - m;
         self.list.wnd().move_to(m, y, w - 2 * m, list_bottom - y);
         self.fit_pattern();

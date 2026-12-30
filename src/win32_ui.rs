@@ -11,7 +11,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 
-use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -19,7 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect,
     FrameRect, GetDC,
     GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Polygon, ReleaseDC,
-    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, NULL_PEN,
     PS_SOLID,
 };
@@ -30,7 +29,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Controls::{
     ImageList_Create, ImageList_ReplaceIcon, SetWindowTheme,
-    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT,
+    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    CDRF_SKIPDEFAULT,
     DRAWITEMSTRUCT, HDITEMW, HDI_TEXT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK, LVCF_SUBITEM,
     LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVIS_FOCUSED,
     LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMCOUNT,
@@ -49,8 +49,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, EnumChildWindows, GetClassNameW, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect,
+    DestroyWindow, DispatchMessageW, GetClassNameW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, KillTimer, LoadCursorW,
     LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
@@ -61,7 +61,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
     WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::ffi::{from_wide, wide, OwnedHandle, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
@@ -134,7 +134,6 @@ fn set_ud(hwnd: HWND, v: isize) {
 
 #[derive(Clone, Copy)]
 pub struct Theme {
-    pub dark: bool,
     pub bg: u32,
     pub ctrl_bg: u32,
     pub text: u32,
@@ -142,6 +141,8 @@ pub struct Theme {
     pub btn_face: u32,
     pub btn_pressed: u32,
     pub btn_border: u32,
+    pub sel_bg: u32,
+    pub sel_text: u32,
 }
 
 // --- events / handler ---
@@ -171,7 +172,6 @@ pub trait Handler: 'static {
 pub fn make_theme(dark: bool) -> Theme {
     let p = crate::theme::palette(dark);
     Theme {
-        dark,
         bg: p.bg,
         ctrl_bg: p.ctrl_bg,
         text: p.text,
@@ -179,6 +179,8 @@ pub fn make_theme(dark: bool) -> Theme {
         btn_face: p.btn_face,
         btn_pressed: p.btn_pressed,
         btn_border: p.btn_border,
+        sel_bg: p.sel_bg,
+        sel_text: p.sel_text,
     }
 }
 
@@ -242,6 +244,13 @@ impl Wnd {
         let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         unsafe { GetClientRect(self.0, &mut rc) };
         (rc.right - rc.left, rc.bottom - rc.top)
+    }
+    /// Outer (frame) height of the control. For an auto-sized ComboBox this is
+    /// the closed selection-field height, used as the shared top-row height.
+    pub fn window_height(self) -> i32 {
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(self.0, &mut rc) };
+        rc.bottom - rc.top
     }
     /// Apply the ComboBox/Edit dark styling (`DarkMode_CFD` / `CFD`).
     pub fn set_cfd_theme(self, dark: bool) {
@@ -357,10 +366,14 @@ impl ImageList {
 // --- controls ---
 
 fn create(parent: Wnd, class: &str, text: &str, style: u32, id: u16) -> Wnd {
+    create_ex(parent, 0, class, text, style, id)
+}
+
+fn create_ex(parent: Wnd, ex_style: u32, class: &str, text: &str, style: u32, id: u16) -> Wnd {
     let h = with_wide_str(class, |c| {
         with_wide_str(text, |t| unsafe {
             CreateWindowExW(
-                0,
+                ex_style,
                 c,
                 t,
                 style,
@@ -415,9 +428,11 @@ impl Button {
 
 impl Edit {
     pub fn create(parent: Wnd, id: u16) -> Edit {
-        // Borderless (no WS_EX_CLIENTEDGE): the parent draws a 1px themed frame.
-        Edit(create(
+        // WS_EX_CLIENTEDGE + the CFD visual style render a crisp 1px themed edit
+        // border matching the ComboBox in both dark and light mode.
+        Edit(create_ex(
             parent,
+            WS_EX_CLIENTEDGE,
             "Edit",
             "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
@@ -534,16 +549,7 @@ impl ListView {
         let hs = Box::into_raw(Box::new(HeaderState {
             sort_col: -1,
             ascending: true,
-            theme: Theme {
-                dark: false,
-                bg: 0xF0F0F0,
-                ctrl_bg: 0xFFFFFF,
-                text: 0,
-                border: 0xA0A0A0,
-                btn_face: 0xE1E1E1,
-                btn_pressed: 0xC8C8C8,
-                btn_border: 0xA0A0A0,
-            },
+            theme: make_theme(false), // placeholder; set by apply_theme()
         }));
         unsafe {
             SetWindowSubclass(lv.0 .0, Some(list_subclass), SUBCLASS_ID, hs as usize);
@@ -651,17 +657,20 @@ impl ListView {
         self.0.send(LVM_ENSUREVISIBLE, row as WPARAM, 0);
     }
 
-    /// Apply list background/text colors and dark scrollbar + header themes.
+    /// Apply list background/text colors. The list and its header carry no
+    /// visual-style theme so the Explorer theme can't draw faint column
+    /// guidelines down the whole client (rows and the empty area below them).
+    /// Row colours come from the LVM_SET*COLOR calls, the selection from
+    /// list_item_customdraw, and the header is fully owner-drawn. Trade-off:
+    /// the list scrollbar is the classic (non-dark) one.
     pub fn apply_theme(self, theme: Theme) {
         self.0.send(LVM_SETBKCOLOR, 0, theme.ctrl_bg as LPARAM);
         self.0.send(LVM_SETTEXTBKCOLOR, 0, theme.ctrl_bg as LPARAM);
         self.0.send(LVM_SETTEXTCOLOR, 0, theme.text as LPARAM);
-        let lv_theme = if theme.dark { "DarkMode_Explorer" } else { "Explorer" };
-        with_wide_str(lv_theme, |p| unsafe { SetWindowTheme(self.0 .0, p, null()) });
+        self.0.disable_theme();
         let hdr = self.header();
         if !hdr.is_null() {
-            let h_theme = if theme.dark { "DarkMode_ItemsView" } else { "ItemsView" };
-            with_wide_str(h_theme, |p| unsafe { SetWindowTheme(hdr, p, null()) });
+            Wnd(hdr).disable_theme();
         }
         let hs = self.hs();
         if !hs.is_null() {
@@ -908,8 +917,16 @@ fn list_item_customdraw(lp: LPARAM, theme: Theme) -> LRESULT {
     match cd.nmcd.dwDrawStage {
         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
         CDDS_ITEMPREPAINT => {
-            cd.clrText = theme.text as COLORREF;
-            cd.clrTextBk = theme.ctrl_bg as COLORREF;
+            // The list carries no visual-style theme (so it draws no column
+            // guidelines), which also means we must colour the selection row
+            // ourselves — the theme no longer does it.
+            if cd.nmcd.uItemState & CDIS_SELECTED != 0 {
+                cd.clrText = theme.sel_text as COLORREF;
+                cd.clrTextBk = theme.sel_bg as COLORREF;
+            } else {
+                cd.clrText = theme.text as COLORREF;
+                cd.clrTextBk = theme.ctrl_bg as COLORREF;
+            }
             CDRF_DODEFAULT as LRESULT
         }
         _ => CDRF_DODEFAULT as LRESULT,
@@ -995,36 +1012,6 @@ extern "system" fn list_subclass(
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
-// --- erase background: fill + themed edit frames ---
-
-struct FrameCtx {
-    hdc: HDC,
-    color: u32,
-}
-
-extern "system" fn frame_edit_cb(child: HWND, lp: LPARAM) -> BOOL {
-    let ctx = unsafe { &*(lp as *const FrameCtx) };
-    if get_class(child) == "Edit" {
-        let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        unsafe { GetWindowRect(child, &mut wr) };
-        let parent = unsafe { GetParent(child) };
-        let mut tl = POINT { x: wr.left, y: wr.top };
-        let mut br = POINT { x: wr.right, y: wr.bottom };
-        unsafe {
-            ScreenToClient(parent, &mut tl);
-            ScreenToClient(parent, &mut br);
-        }
-        let fr = RECT {
-            left: tl.x - 1,
-            top: tl.y - 1,
-            right: br.x + 1,
-            bottom: br.y + 1,
-        };
-        frame(ctx.hdc, &fr, ctx.color);
-    }
-    1
-}
-
 // --- generic window procedure ---
 
 fn handler_ref<'a, H: Handler>(hwnd: HWND) -> Option<&'a mut H> {
@@ -1091,10 +1078,6 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                 unsafe { GetClientRect(hwnd, &mut rc) };
                 fill(hdc, &rc, theme.bg);
-                let ctx = FrameCtx { hdc, color: theme.border };
-                unsafe {
-                    EnumChildWindows(hwnd, Some(frame_edit_cb), &ctx as *const FrameCtx as LPARAM);
-                }
                 return 1;
             }
             0
@@ -1211,9 +1194,13 @@ pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> Wnd {
     register_class::<H>(cfg.class_name);
     let cls = wide(cfg.class_name);
     let title = wide(cfg.title);
+    // Created hidden on purpose: build() applies the theme (which sets the class
+    // background brush via SetClassLongPtrW) and stores the handler before the
+    // first paint, so the initial frame is never shown with the default white
+    // COLOR_WINDOW brush. ShowWindow below reveals it already themed.
     let (style, parent) = match cfg.owner {
-        Some(o) => (WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN, o.0),
-        None => (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, null_mut()),
+        Some(o) => (WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, o.0),
+        None => (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, null_mut()),
     };
     let hwnd = unsafe {
         CreateWindowExW(

@@ -1,5 +1,12 @@
 # Rust build output
 /target
 
+# Compiled binaries / debug symbols
+*.exe
+*.pdb
+
 # Packaged build/dist artifacts
 *.zip
+
+# VM / test screenshots and scratch output
+*.png

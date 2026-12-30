@@ -219,14 +219,15 @@ impl App {
         let (w, h) = self.main.client_size();
         let m = scale(self.dpi, 8);
         let gap = scale(self.dpi, 6);
-        let eh = scale(self.dpi, 22);
         let bh = scale(self.dpi, 26);
         let ch = scale(self.dpi, 22);
         let sh = scale(self.dpi, 24);
 
+        // Search edit: WS_EX_CLIENTEDGE themed border, full row height.
+        let row_h = scale(self.dpi, 24);
         let mut y = m;
-        self.search.wnd().move_to(m + 1, y, w - 2 * m - 2, eh);
-        y += eh + m;
+        self.search.wnd().move_to(m, y, w - 2 * m, row_h);
+        y += row_h + m;
 
         // Buttons sized to their (possibly dynamic) label width.
         let btn_pad = scale(self.dpi, 24);
