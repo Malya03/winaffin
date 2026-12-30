@@ -1,0 +1,1294 @@
+//! Safe, themed Win32 widget toolkit for winaffin.
+//!
+//! This is the ONLY UI module allowed to use `unsafe`. It owns the window
+//! class, the single generic `wnd_proc` bridge, every control, all owner-draw
+//! painting, the list-header subclass, the tray icon and menus. Application
+//! logic (ui.rs, rules_ui.rs) talks to it purely through safe handles, the
+//! `Handler` trait and the `Event` enum, so those modules compile under
+//! `#![deny(unsafe_code)]`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ptr::{null, null_mut};
+
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect,
+    FrameRect, GetDC,
+    GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Polygon, ReleaseDC,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, NULL_PEN,
+    PS_SOLID,
+};
+use windows_sys::Win32::System::SystemServices::SS_OWNERDRAW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::Controls::{
+    ImageList_Create, ImageList_ReplaceIcon, SetWindowTheme,
+    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT,
+    DRAWITEMSTRUCT, HDITEMW, HDI_TEXT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK, LVCF_SUBITEM,
+    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVIS_FOCUSED,
+    LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMCOUNT,
+    LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
+    LVM_SETCOLUMNWIDTH, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_FOCUSED, LVNI_SELECTED,
+    LVN_COLUMNCLICK, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVSIL_SMALL, NMCUSTOMDRAW, NMHDR,
+    NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_STATIC,
+};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, GetWindowSubclass, SetWindowSubclass, SHGetFileInfoW, Shell_NotifyIconW,
+    ShellExecuteW, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, GetClassNameW, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, KillTimer, LoadCursorW,
+    LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, BS_OWNERDRAW, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT, ES_AUTOHSCROLL, GCLP_HBRBACKGROUND,
+    GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK, MF_STRING, MSG, SW_HIDE, SW_SHOW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
+    WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+
+use crate::ffi::{from_wide, wide, OwnedHandle, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+
+const WM_TRAY: u32 = WM_APP + 1;
+const TRAY_UID: u32 = 1;
+const SUBCLASS_ID: usize = 1;
+
+// Owner-draw control tags stored in each control's GWLP_USERDATA.
+const TAG_CHECKBOX: isize = 0b10;
+const TAG_CHECKED: isize = 0b01;
+
+// Edit control messages (not re-exported by windows-sys in a stable path).
+const EM_SETMARGINS: u32 = 0x00D3;
+const EM_SETCUEBANNER: u32 = 0x1501;
+const EC_LEFTMARGIN: usize = 0x0001;
+const EC_RIGHTMARGIN: usize = 0x0002;
+
+// --- shared helpers (unsafe confined here) ---
+
+thread_local! {
+    static BRUSHES: RefCell<HashMap<u32, isize>> = RefCell::new(HashMap::new());
+}
+
+/// Process-lifetime cached solid brush for a color (bounded by palette size).
+fn brush_for(color: u32) -> HBRUSH {
+    BRUSHES.with(|b| {
+        let mut m = b.borrow_mut();
+        *m.entry(color)
+            .or_insert_with(|| unsafe { CreateSolidBrush(color as COLORREF) } as isize) as HBRUSH
+    })
+}
+
+fn module() -> HINSTANCE {
+    unsafe { GetModuleHandleW(null()) }
+}
+
+/// Encode a &str as NUL-terminated UTF-16 (stack buffer, heap fallback).
+pub fn with_wide_str<R>(s: &str, f: impl FnOnce(*const u16) -> R) -> R {
+    const CAP: usize = 256;
+    let mut buf = [0u16; CAP];
+    let mut n = 0usize;
+    for u in s.encode_utf16() {
+        if n + 1 >= CAP {
+            let mut v: Vec<u16> = s.encode_utf16().collect();
+            v.push(0);
+            return f(v.as_ptr());
+        }
+        buf[n] = u;
+        n += 1;
+    }
+    buf[n] = 0;
+    f(buf.as_ptr())
+}
+
+fn get_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    from_wide(&buf[..n.max(0) as usize])
+}
+
+fn ud(hwnd: HWND) -> isize {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+}
+fn set_ud(hwnd: HWND, v: isize) {
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, v) };
+}
+
+// --- theme ---
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub dark: bool,
+    pub bg: u32,
+    pub ctrl_bg: u32,
+    pub text: u32,
+    pub border: u32,
+    pub btn_face: u32,
+    pub btn_pressed: u32,
+    pub btn_border: u32,
+}
+
+// --- events / handler ---
+
+pub enum Event {
+    Resize,
+    Command(u16),
+    ColumnClick(i32),
+    Timer(u32),
+    Hotkey,
+    TrayLeft,
+    TrayRight,
+    ThemeChanged,
+    Close,
+    Destroy,
+}
+
+pub trait Handler: 'static {
+    fn on_event(&mut self, ev: Event);
+    fn theme(&self) -> Theme;
+    fn quits_app_on_close(&self) -> bool {
+        true
+    }
+}
+
+/// Build a toolkit Theme from the app palette for a light/dark mode.
+pub fn make_theme(dark: bool) -> Theme {
+    let p = crate::theme::palette(dark);
+    Theme {
+        dark,
+        bg: p.bg,
+        ctrl_bg: p.ctrl_bg,
+        text: p.text,
+        border: p.btn_border,
+        btn_face: p.btn_face,
+        btn_pressed: p.btn_pressed,
+        btn_border: p.btn_border,
+    }
+}
+
+// --- window handle ---
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Wnd(pub HWND);
+
+impl Wnd {
+    #[inline]
+    pub fn raw(self) -> HWND {
+        self.0
+    }
+    fn send(self, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { SendMessageW(self.0, msg, w, l) }
+    }
+    pub fn text(self) -> String {
+        let len = unsafe { GetWindowTextLengthW(self.0) }.max(0) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let n = unsafe { GetWindowTextW(self.0, buf.as_mut_ptr(), buf.len() as i32) };
+        from_wide(&buf[..n.max(0) as usize])
+    }
+    pub fn set_text(self, s: &str) {
+        with_wide_str(s, |p| unsafe { SetWindowTextW(self.0, p) });
+    }
+    pub fn move_to(self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe { MoveWindow(self.0, x, y, w.max(0), h.max(0), 1) };
+    }
+    pub fn show(self, visible: bool) {
+        unsafe { ShowWindow(self.0, if visible { SW_SHOW } else { SW_HIDE }) };
+    }
+    pub fn invalidate(self) {
+        unsafe { InvalidateRect(self.0, null(), 1) };
+    }
+    pub fn destroy(self) {
+        unsafe { DestroyWindow(self.0) };
+    }
+    pub fn focus(self) {
+        unsafe {
+            ShowWindow(self.0, SW_SHOW);
+            SetForegroundWindow(self.0);
+        }
+    }
+    pub fn set_font(self, font: &Font) {
+        self.send(WM_SETFONT, font.0 as WPARAM, 1);
+    }
+    pub fn set_timer(self, id: u32, ms: u32) {
+        unsafe { SetTimer(self.0, id as usize, ms, None) };
+    }
+    pub fn kill_timer(self, id: u32) {
+        unsafe { KillTimer(self.0, id as usize) };
+    }
+    pub fn register_hotkey(self, id: i32, mods: u32, vk: u32) {
+        unsafe { RegisterHotKey(self.0, id, mods, vk) };
+    }
+    pub fn unregister_hotkey(self, id: i32) {
+        unsafe { UnregisterHotKey(self.0, id) };
+    }
+    pub fn client_size(self) -> (i32, i32) {
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetClientRect(self.0, &mut rc) };
+        (rc.right - rc.left, rc.bottom - rc.top)
+    }
+    /// Apply the ComboBox/Edit dark styling (`DarkMode_CFD` / `CFD`).
+    pub fn set_cfd_theme(self, dark: bool) {
+        let t = if dark { "DarkMode_CFD" } else { "CFD" };
+        with_wide_str(t, |p| unsafe { SetWindowTheme(self.0, p, null()) });
+    }
+    /// Strip visual styles so only our owner-draw paints (no stray dark-theme
+    /// button border around BS_OWNERDRAW controls).
+    pub fn disable_theme(self) {
+        with_wide_str("", |p| unsafe { SetWindowTheme(self.0, p, p) });
+    }
+    /// Point the window class background brush at `color`. This is what the
+    /// system (and the DWM capture-exclusion surface used by Hide Self) fills
+    /// with when it erases outside our WM_ERASEBKGND — without it the default
+    /// COLOR_WINDOW (white) shows through as a patch.
+    pub fn set_class_bg(self, color: u32) {
+        unsafe { SetClassLongPtrW(self.0, GCLP_HBRBACKGROUND, brush_for(color) as isize) };
+    }
+}
+
+/// Width in pixels of `s` rendered with `font` (DPI-scaled, via the screen DC).
+pub fn text_width(font: &Font, s: &str) -> i32 {
+    let w = wide(s);
+    let n = (w.len() as i32 - 1).max(0); // drop the NUL terminator
+    unsafe {
+        let hdc = GetDC(null_mut());
+        let old = SelectObject(hdc, font.0 as _);
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(hdc, w.as_ptr(), n, &mut sz);
+        SelectObject(hdc, old);
+        ReleaseDC(null_mut(), hdc);
+        sz.cx
+    }
+}
+
+// --- font ---
+
+pub struct Font(HFONT);
+
+impl Font {
+    pub fn new(dpi: i32, face: &str, pt: i32) -> Font {
+        let w = wide(face);
+        let h = unsafe {
+            CreateFontW(
+                -(pt * dpi / 96),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                0,
+                0,
+                w.as_ptr(),
+            )
+        };
+        Font(h)
+    }
+}
+
+impl Drop for Font {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DeleteObject(self.0 as _) };
+        }
+    }
+}
+
+// --- image list ---
+
+pub struct ImageList(HIMAGELIST);
+
+impl ImageList {
+    pub fn new(dpi: i32) -> ImageList {
+        let cy = 16 * dpi / 96;
+        ImageList(unsafe { ImageList_Create(cy, cy, ILC_COLOR32 | ILC_MASK, 16, 16) })
+    }
+    /// Extract the small shell icon of a process image; -1 on failure.
+    pub fn icon_index_for_pid(&self, pid: u32) -> i32 {
+        let Ok(h) =
+            OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+        else {
+            return -1;
+        };
+        let mut path = [0u16; 260];
+        let mut len = path.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(h.get(), 0, path.as_mut_ptr(), &mut len) } == 0 {
+            return -1;
+        }
+        let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            SHGetFileInfoW(
+                path.as_ptr(),
+                0,
+                &mut sfi,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON,
+            )
+        };
+        if r == 0 || sfi.hIcon.is_null() {
+            return -1;
+        }
+        let idx = unsafe { ImageList_ReplaceIcon(self.0, -1, sfi.hIcon) };
+        unsafe { DestroyIcon(sfi.hIcon) };
+        idx
+    }
+}
+
+// --- controls ---
+
+fn create(parent: Wnd, class: &str, text: &str, style: u32, id: u16) -> Wnd {
+    let h = with_wide_str(class, |c| {
+        with_wide_str(text, |t| unsafe {
+            CreateWindowExW(
+                0,
+                c,
+                t,
+                style,
+                0,
+                0,
+                0,
+                0,
+                parent.0,
+                id as usize as _,
+                module(),
+                null(),
+            )
+        })
+    });
+    Wnd(h)
+}
+
+macro_rules! control {
+    ($name:ident) => {
+        #[derive(Clone, Copy)]
+        #[repr(transparent)]
+        pub struct $name(pub Wnd);
+        impl $name {
+            #[inline]
+            pub fn wnd(self) -> Wnd {
+                self.0
+            }
+        }
+    };
+}
+
+control!(Button);
+control!(Edit);
+control!(CheckBox);
+control!(ComboBox);
+control!(StatusStrip);
+control!(ListView);
+
+impl Button {
+    pub fn create(parent: Wnd, id: u16, text: &str) -> Button {
+        let b = Button(create(
+            parent,
+            "Button",
+            text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+            id,
+        ));
+        b.0.disable_theme();
+        b
+    }
+}
+
+impl Edit {
+    pub fn create(parent: Wnd, id: u16) -> Edit {
+        // Borderless (no WS_EX_CLIENTEDGE): the parent draws a 1px themed frame.
+        Edit(create(
+            parent,
+            "Edit",
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            id,
+        ))
+    }
+    pub fn text(self) -> String {
+        self.0.text()
+    }
+    pub fn set_text(self, s: &str) {
+        self.0.set_text(s);
+    }
+    /// Horizontal padding and a placeholder cue banner (shown until typed into).
+    pub fn configure(self, dpi: i32, cue: &str) {
+        let m = (6 * dpi / 96) as u32;
+        let margins = (m | (m << 16)) as LPARAM;
+        self.0
+            .send(EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, margins);
+        with_wide_str(cue, |p| self.0.send(EM_SETCUEBANNER, 1, p as LPARAM));
+    }
+}
+
+impl CheckBox {
+    pub fn create(parent: Wnd, id: u16, text: &str) -> CheckBox {
+        let c = CheckBox(create(
+            parent,
+            "Button",
+            text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+            id,
+        ));
+        c.0.disable_theme();
+        set_ud(c.0 .0, TAG_CHECKBOX);
+        c
+    }
+    pub fn is_checked(self) -> bool {
+        ud(self.0 .0) & TAG_CHECKED != 0
+    }
+    pub fn set_checked(self, on: bool) {
+        set_ud(self.0 .0, TAG_CHECKBOX | if on { TAG_CHECKED } else { 0 });
+        self.0.invalidate();
+    }
+}
+
+impl ComboBox {
+    pub fn create(parent: Wnd, id: u16) -> ComboBox {
+        ComboBox(create(
+            parent,
+            "ComboBox",
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            id,
+        ))
+    }
+    pub fn add_item(self, s: &str) {
+        with_wide_str(s, |p| self.0.send(CB_ADDSTRING, 0, p as LPARAM));
+    }
+    pub fn selected(self) -> usize {
+        let i = self.0.send(CB_GETCURSEL, 0, 0);
+        if i < 0 { 0 } else { i as usize }
+    }
+    pub fn select(self, i: usize) {
+        self.0.send(CB_SETCURSEL, i, 0);
+    }
+}
+
+impl StatusStrip {
+    pub fn create(parent: Wnd, id: u16) -> StatusStrip {
+        StatusStrip(create(
+            parent,
+            "Static",
+            "",
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW as u32,
+            id,
+        ))
+    }
+    pub fn set_text(self, s: &str) {
+        self.0.set_text(s);
+        self.0.invalidate();
+    }
+}
+
+// --- list view ---
+
+#[derive(Clone, Copy)]
+pub enum SortOrder {
+    Ascending,
+    Descending,
+}
+
+/// Per-list state the header subclass reads to owner-draw the header.
+struct HeaderState {
+    sort_col: i32,
+    ascending: bool,
+    theme: Theme,
+}
+
+impl ListView {
+    pub fn create(parent: Wnd, id: u16) -> ListView {
+        let lv = ListView(create(
+            parent,
+            "SysListView32",
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0001, /* LVS_REPORT */
+            id,
+        ));
+        lv.0.send(
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            0,
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM,
+        );
+        // Leak a HeaderState for process life (one list per window, lives as
+        // long as the window) and subclass the list to owner-draw its header.
+        let hs = Box::into_raw(Box::new(HeaderState {
+            sort_col: -1,
+            ascending: true,
+            theme: Theme {
+                dark: false,
+                bg: 0xF0F0F0,
+                ctrl_bg: 0xFFFFFF,
+                text: 0,
+                border: 0xA0A0A0,
+                btn_face: 0xE1E1E1,
+                btn_pressed: 0xC8C8C8,
+                btn_border: 0xA0A0A0,
+            },
+        }));
+        unsafe {
+            SetWindowSubclass(lv.0 .0, Some(list_subclass), SUBCLASS_ID, hs as usize);
+        }
+        lv
+    }
+
+    fn header(self) -> HWND {
+        self.0.send(LVM_GETHEADER, 0, 0) as HWND
+    }
+    fn hs(self) -> *mut HeaderState {
+        let mut refdata: usize = 0;
+        unsafe { GetWindowSubclass(self.0 .0, Some(list_subclass), SUBCLASS_ID, &mut refdata) };
+        refdata as *mut HeaderState
+    }
+
+    pub fn set_image_list(self, il: &ImageList) {
+        self.0
+            .send(LVM_SETIMAGELIST, LVSIL_SMALL as WPARAM, il.0 as LPARAM);
+    }
+    pub fn set_redraw(self, on: bool) {
+        self.0.send(WM_SETREDRAW, on as WPARAM, 0);
+    }
+    pub fn clear(self) {
+        self.0.send(LVM_DELETEALLITEMS, 0, 0);
+    }
+    pub fn insert_column(self, idx: i32, text: &str, width: i32) {
+        with_wide_str(text, |p| {
+            let mut col: LVCOLUMNW = unsafe { std::mem::zeroed() };
+            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            col.cx = width;
+            col.pszText = p as *mut u16;
+            col.iSubItem = idx;
+            self.0
+                .send(LVM_INSERTCOLUMNW, idx as WPARAM, &col as *const LVCOLUMNW as LPARAM);
+        });
+    }
+    pub fn set_column_width(self, col: i32, width: i32) {
+        self.0
+            .send(LVM_SETCOLUMNWIDTH, col as WPARAM, width.max(0) as LPARAM);
+    }
+    /// Client width of the list itself; excludes the vertical scrollbar when
+    /// one is shown (GetClientRect semantics).
+    pub fn client_width(self) -> i32 {
+        self.0.client_size().0
+    }
+    pub fn insert_row(self, row: i32, text: &str, image: i32, lparam: isize) {
+        with_wide_str(text, |p| {
+            let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+            it.mask = LVIF_TEXT | LVIF_PARAM | if image >= 0 { LVIF_IMAGE } else { 0 };
+            it.iItem = row;
+            it.pszText = p as *mut u16;
+            it.iImage = image;
+            it.lParam = lparam;
+            self.0.send(LVM_INSERTITEMW, 0, &it as *const LVITEMW as LPARAM);
+        });
+    }
+    pub fn set_cell(self, row: i32, col: i32, text: &str) {
+        with_wide_str(text, |p| {
+            let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+            it.mask = LVIF_TEXT;
+            it.iItem = row;
+            it.iSubItem = col;
+            it.pszText = p as *mut u16;
+            self.0.send(LVM_SETITEMW, 0, &it as *const LVITEMW as LPARAM);
+        });
+    }
+    pub fn item_count(self) -> i32 {
+        self.0.send(LVM_GETITEMCOUNT, 0, 0) as i32
+    }
+    pub fn selected_indices(self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut i: isize = -1;
+        loop {
+            i = self.0.send(LVM_GETNEXTITEM, i as WPARAM, LVNI_SELECTED as LPARAM);
+            if i == -1 {
+                break;
+            }
+            out.push(i as usize);
+        }
+        out
+    }
+    pub fn focused_index(self) -> Option<usize> {
+        let i = self.0.send(LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as LPARAM);
+        (i != -1).then_some(i as usize)
+    }
+    pub fn set_item_state(self, item: isize, state: u32, mask: u32) {
+        let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+        it.state = state;
+        it.stateMask = mask;
+        self.0
+            .send(LVM_SETITEMSTATE, item as WPARAM, &it as *const LVITEMW as LPARAM);
+    }
+    pub fn select_and_focus(self, row: usize) {
+        self.set_item_state(
+            row as isize,
+            LVIS_SELECTED | LVIS_FOCUSED,
+            LVIS_SELECTED | LVIS_FOCUSED,
+        );
+    }
+    pub fn top_index(self) -> i32 {
+        self.0.send(LVM_GETTOPINDEX, 0, 0) as i32
+    }
+    pub fn ensure_visible(self, row: i32) {
+        self.0.send(LVM_ENSUREVISIBLE, row as WPARAM, 0);
+    }
+
+    /// Apply list background/text colors and dark scrollbar + header themes.
+    pub fn apply_theme(self, theme: Theme) {
+        self.0.send(LVM_SETBKCOLOR, 0, theme.ctrl_bg as LPARAM);
+        self.0.send(LVM_SETTEXTBKCOLOR, 0, theme.ctrl_bg as LPARAM);
+        self.0.send(LVM_SETTEXTCOLOR, 0, theme.text as LPARAM);
+        let lv_theme = if theme.dark { "DarkMode_Explorer" } else { "Explorer" };
+        with_wide_str(lv_theme, |p| unsafe { SetWindowTheme(self.0 .0, p, null()) });
+        let hdr = self.header();
+        if !hdr.is_null() {
+            let h_theme = if theme.dark { "DarkMode_ItemsView" } else { "ItemsView" };
+            with_wide_str(h_theme, |p| unsafe { SetWindowTheme(hdr, p, null()) });
+        }
+        let hs = self.hs();
+        if !hs.is_null() {
+            unsafe { (*hs).theme = theme };
+        }
+        self.0.invalidate();
+        if !hdr.is_null() {
+            unsafe { InvalidateRect(hdr, null(), 1) };
+        }
+    }
+
+    pub fn set_sort_indicator(self, col: i32, order: SortOrder) {
+        let hs = self.hs();
+        if !hs.is_null() {
+            unsafe {
+                (*hs).sort_col = col;
+                (*hs).ascending = matches!(order, SortOrder::Ascending);
+            }
+        }
+        let hdr = self.header();
+        if !hdr.is_null() {
+            unsafe { InvalidateRect(hdr, null(), 1) };
+        }
+    }
+}
+
+// --- tray icon ---
+
+pub struct TrayIcon {
+    owner: HWND,
+}
+
+impl TrayIcon {
+    pub fn new(owner: Wnd, tip: &str) -> TrayIcon {
+        let mut nid = tray_data(owner.0);
+        let w = wide(tip);
+        let n = w.len().min(nid.szTip.len());
+        nid.szTip[..n].copy_from_slice(&w[..n]);
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        TrayIcon { owner: owner.0 }
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        let nid = tray_data(self.owner);
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+    }
+}
+
+fn tray_data(owner: HWND) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = owner;
+    nid.uID = TRAY_UID;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    nid
+}
+
+/// Show a context menu at the cursor and return the chosen command id.
+pub fn show_popup(owner: Wnd, items: &[(&str, u16)]) -> Option<u16> {
+    unsafe {
+        let menu = CreatePopupMenu();
+        for (label, id) in items {
+            with_wide_str(label, |p| AppendMenuW(menu, MF_STRING, *id as usize, p));
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(owner.0);
+        let cmd = TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_RETURNCMD, pt.x, pt.y, owner.0, null());
+        DestroyMenu(menu);
+        (cmd != 0).then_some(cmd as u16)
+    }
+}
+
+// --- painting helpers ---
+
+fn fill(hdc: HDC, rc: &RECT, color: u32) {
+    unsafe { FillRect(hdc, rc, brush_for(color)) };
+}
+
+fn frame(hdc: HDC, rc: &RECT, color: u32) {
+    unsafe { FrameRect(hdc, rc, brush_for(color)) };
+}
+
+fn draw_text(hdc: HDC, text: &str, rc: &RECT, color: u32, flags: u32, font: HFONT) {
+    unsafe {
+        let old = if font.is_null() {
+            null_mut()
+        } else {
+            SelectObject(hdc, font as _)
+        };
+        SetBkMode(hdc, 1); // TRANSPARENT
+        SetTextColor(hdc, color as COLORREF);
+        let w = wide(text);
+        let mut r = *rc;
+        DrawTextW(hdc, w.as_ptr(), -1, &mut r, flags);
+        if !old.is_null() {
+            SelectObject(hdc, old);
+        }
+    }
+}
+
+fn control_font(hwnd: HWND) -> HFONT {
+    unsafe { SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT }
+}
+
+fn fill_triangle(hdc: HDC, pts: &[POINT], color: u32) {
+    unsafe {
+        let br = CreateSolidBrush(color as COLORREF);
+        let old_br = SelectObject(hdc, br as _);
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(br as _);
+    }
+}
+
+/// Draw a connected polyline with a solid pen of the given width.
+fn polyline(hdc: HDC, pts: &[POINT], color: u32, width: i32) {
+    if pts.len() < 2 {
+        return;
+    }
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width.max(1), color as COLORREF);
+        let old = SelectObject(hdc, pen as _);
+        MoveToEx(hdc, pts[0].x, pts[0].y, null_mut());
+        for p in &pts[1..] {
+            LineTo(hdc, p.x, p.y);
+        }
+        SelectObject(hdc, old);
+        DeleteObject(pen as _);
+    }
+}
+
+fn draw_push_button(dis: &DRAWITEMSTRUCT, theme: Theme) {
+    let pressed = dis.itemState & ODS_SELECTED != 0;
+    let face = if pressed { theme.btn_pressed } else { theme.btn_face };
+    fill(dis.hDC, &dis.rcItem, face);
+    frame(dis.hDC, &dis.rcItem, theme.btn_border);
+    let text = Wnd(dis.hwndItem).text();
+    draw_text(
+        dis.hDC,
+        &text,
+        &dis.rcItem,
+        theme.text,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        control_font(dis.hwndItem),
+    );
+}
+
+fn draw_checkbox(dis: &DRAWITEMSTRUCT, theme: Theme, checked: bool) {
+    fill(dis.hDC, &dis.rcItem, theme.bg);
+    let rc = dis.rcItem;
+    let h = rc.bottom - rc.top;
+    let box_sz = (h - 4).clamp(12, 18);
+    let bx = rc.left + 2;
+    let by = rc.top + (h - box_sz) / 2;
+    let box_rc = RECT {
+        left: bx,
+        top: by,
+        right: bx + box_sz,
+        bottom: by + box_sz,
+    };
+    fill(dis.hDC, &box_rc, theme.ctrl_bg);
+    frame(dis.hDC, &box_rc, theme.btn_border);
+    if checked {
+        // Crisp vector tick: down-stroke then up-stroke, pen scaled to the box.
+        let pts = [
+            POINT { x: bx + box_sz * 22 / 100, y: by + box_sz * 52 / 100 },
+            POINT { x: bx + box_sz * 42 / 100, y: by + box_sz * 72 / 100 },
+            POINT { x: bx + box_sz * 78 / 100, y: by + box_sz * 28 / 100 },
+        ];
+        polyline(dis.hDC, &pts, theme.text, (box_sz / 7).max(2));
+    }
+    let label_rc = RECT {
+        left: bx + box_sz + 6,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    let text = Wnd(dis.hwndItem).text();
+    draw_text(
+        dis.hDC,
+        &text,
+        &label_rc,
+        theme.text,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        control_font(dis.hwndItem),
+    );
+    if dis.itemState & ODS_FOCUS != 0 {
+        let fr = RECT {
+            left: rc.left + 1,
+            top: rc.top + 1,
+            right: rc.right - 1,
+            bottom: rc.bottom - 1,
+        };
+        unsafe { DrawFocusRect(dis.hDC, &fr) };
+    }
+}
+
+fn draw_status(dis: &DRAWITEMSTRUCT, theme: Theme) {
+    fill(dis.hDC, &dis.rcItem, theme.bg);
+    let sep = RECT {
+        left: dis.rcItem.left,
+        top: dis.rcItem.top,
+        right: dis.rcItem.right,
+        bottom: dis.rcItem.top + 1,
+    };
+    fill(dis.hDC, &sep, theme.border);
+    let mut text_rc = dis.rcItem;
+    text_rc.left += 8;
+    text_rc.top += 1;
+    let text = Wnd(dis.hwndItem).text();
+    draw_text(
+        dis.hDC,
+        &text,
+        &text_rc,
+        theme.text,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        control_font(dis.hwndItem),
+    );
+}
+
+fn draw_owner_item(dis: &DRAWITEMSTRUCT, theme: Theme) {
+    if dis.CtlType == ODT_BUTTON {
+        if ud(dis.hwndItem) & TAG_CHECKBOX != 0 {
+            draw_checkbox(dis, theme, ud(dis.hwndItem) & TAG_CHECKED != 0);
+        } else {
+            draw_push_button(dis, theme);
+        }
+    } else if dis.CtlType == ODT_STATIC {
+        draw_status(dis, theme);
+    }
+}
+
+// --- list item + header custom draw ---
+
+fn list_item_customdraw(lp: LPARAM, theme: Theme) -> LRESULT {
+    let cd = unsafe { &mut *(lp as *mut NMLVCUSTOMDRAW) };
+    match cd.nmcd.dwDrawStage {
+        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+        CDDS_ITEMPREPAINT => {
+            cd.clrText = theme.text as COLORREF;
+            cd.clrTextBk = theme.ctrl_bg as COLORREF;
+            CDRF_DODEFAULT as LRESULT
+        }
+        _ => CDRF_DODEFAULT as LRESULT,
+    }
+}
+
+fn header_item_text(header: HWND, col: i32) -> String {
+    let mut buf = [0u16; 128];
+    let mut it: HDITEMW = unsafe { std::mem::zeroed() };
+    it.mask = HDI_TEXT;
+    it.pszText = buf.as_mut_ptr();
+    it.cchTextMax = buf.len() as i32;
+    unsafe { SendMessageW(header, HDM_GETITEMW, col as WPARAM, &mut it as *mut HDITEMW as LPARAM) };
+    from_wide(&buf)
+}
+
+fn draw_header_item(hdc: HDC, rc: RECT, col: i32, hs: &HeaderState, header: HWND) {
+    let theme = hs.theme;
+    fill(hdc, &rc, theme.btn_face);
+    let div = RECT {
+        left: rc.right - 1,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    fill(hdc, &div, theme.border);
+    let mut text_rc = rc;
+    text_rc.left += 6;
+    text_rc.right -= 18;
+    let text = header_item_text(header, col);
+    draw_text(
+        hdc,
+        &text,
+        &text_rc,
+        theme.text,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        control_font(header),
+    );
+    if hs.sort_col == col {
+        let cx = rc.right - 11;
+        let cy = (rc.top + rc.bottom) / 2;
+        let pts = if hs.ascending {
+            [
+                POINT { x: cx, y: cy + 3 },
+                POINT { x: cx + 8, y: cy + 3 },
+                POINT { x: cx + 4, y: cy - 3 },
+            ]
+        } else {
+            [
+                POINT { x: cx, y: cy - 3 },
+                POINT { x: cx + 8, y: cy - 3 },
+                POINT { x: cx + 4, y: cy + 3 },
+            ]
+        };
+        fill_triangle(hdc, &pts, theme.text);
+    }
+}
+
+extern "system" fn list_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    refdata: usize,
+) -> LRESULT {
+    if msg == WM_NOTIFY {
+        let nm = unsafe { &*(lp as *const NMHDR) };
+        let hdr = unsafe { SendMessageW(hwnd, LVM_GETHEADER, 0, 0) } as HWND;
+        if nm.hwndFrom == hdr && nm.code == NM_CUSTOMDRAW && refdata != 0 {
+            let cd = unsafe { &mut *(lp as *mut NMCUSTOMDRAW) };
+            let hs = unsafe { &*(refdata as *const HeaderState) };
+            return match cd.dwDrawStage {
+                CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+                CDDS_ITEMPREPAINT => {
+                    draw_header_item(cd.hdc, cd.rc, cd.dwItemSpec as i32, hs, hdr);
+                    CDRF_SKIPDEFAULT as LRESULT
+                }
+                _ => CDRF_DODEFAULT as LRESULT,
+            };
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+// --- erase background: fill + themed edit frames ---
+
+struct FrameCtx {
+    hdc: HDC,
+    color: u32,
+}
+
+extern "system" fn frame_edit_cb(child: HWND, lp: LPARAM) -> BOOL {
+    let ctx = unsafe { &*(lp as *const FrameCtx) };
+    if get_class(child) == "Edit" {
+        let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(child, &mut wr) };
+        let parent = unsafe { GetParent(child) };
+        let mut tl = POINT { x: wr.left, y: wr.top };
+        let mut br = POINT { x: wr.right, y: wr.bottom };
+        unsafe {
+            ScreenToClient(parent, &mut tl);
+            ScreenToClient(parent, &mut br);
+        }
+        let fr = RECT {
+            left: tl.x - 1,
+            top: tl.y - 1,
+            right: br.x + 1,
+            bottom: br.y + 1,
+        };
+        frame(ctx.hdc, &fr, ctx.color);
+    }
+    1
+}
+
+// --- generic window procedure ---
+
+fn handler_ref<'a, H: Handler>(hwnd: HWND) -> Option<&'a mut H> {
+    let p = ud(hwnd) as *mut H;
+    unsafe { p.as_mut() }
+}
+
+extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as u16;
+            let ctl = lp as HWND;
+            if !ctl.is_null() && ud(ctl) & TAG_CHECKBOX != 0 {
+                let checked = ud(ctl) & TAG_CHECKED != 0;
+                set_ud(ctl, TAG_CHECKBOX | if checked { 0 } else { TAG_CHECKED });
+                Wnd(ctl).invalidate();
+            }
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                h.on_event(Event::Command(id));
+            }
+            0
+        }
+        WM_NOTIFY => {
+            let nm = unsafe { &*(lp as *const NMHDR) };
+            if get_class(nm.hwndFrom) == "SysListView32" {
+                if nm.code == NM_CUSTOMDRAW {
+                    if let Some(h) = handler_ref::<H>(hwnd) {
+                        return list_item_customdraw(lp, h.theme());
+                    }
+                }
+                if nm.code == LVN_COLUMNCLICK {
+                    let nlv = unsafe { &*(lp as *const NMLISTVIEW) };
+                    if let Some(h) = handler_ref::<H>(hwnd) {
+                        h.on_event(Event::ColumnClick(nlv.iSubItem));
+                    }
+                }
+            }
+            0
+        }
+        WM_DRAWITEM => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                let theme = h.theme();
+                let dis = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
+                draw_owner_item(dis, theme);
+            }
+            1
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                let theme = h.theme();
+                let hdc = wp as HDC;
+                unsafe {
+                    SetTextColor(hdc, theme.text as COLORREF);
+                    SetBkColor(hdc, theme.ctrl_bg as COLORREF);
+                }
+                return brush_for(theme.ctrl_bg) as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_ERASEBKGND => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                let theme = h.theme();
+                let hdc = wp as HDC;
+                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                unsafe { GetClientRect(hwnd, &mut rc) };
+                fill(hdc, &rc, theme.bg);
+                let ctx = FrameCtx { hdc, color: theme.border };
+                unsafe {
+                    EnumChildWindows(hwnd, Some(frame_edit_cb), &ctx as *const FrameCtx as LPARAM);
+                }
+                return 1;
+            }
+            0
+        }
+        WM_SIZE => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                h.on_event(Event::Resize);
+            }
+            0
+        }
+        WM_TIMER => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                h.on_event(Event::Timer(wp as u32));
+            }
+            0
+        }
+        WM_HOTKEY => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                h.on_event(Event::Hotkey);
+            }
+            0
+        }
+        m if m == WM_TRAY => {
+            let ev = (lp & 0xFFFF) as u32;
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                if ev == 0x0205 {
+                    h.on_event(Event::TrayRight);
+                } else if ev == 0x0203 || ev == 0x0202 {
+                    h.on_event(Event::TrayLeft);
+                }
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if lp != 0 {
+                let mut buf = [0u16; 32];
+                let p = lp as *const u16;
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    let c = unsafe { *p.add(i) };
+                    *slot = c;
+                    if c == 0 {
+                        break;
+                    }
+                }
+                if from_wide(&buf).eq_ignore_ascii_case("ImmersiveColorSet") {
+                    if let Some(h) = handler_ref::<H>(hwnd) {
+                        h.on_event(Event::ThemeChanged);
+                    }
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                h.on_event(Event::Close);
+            }
+            unsafe { DestroyWindow(hwnd) };
+            0
+        }
+        WM_DESTROY => {
+            let quit = handler_ref::<H>(hwnd).map(|h| {
+                h.on_event(Event::Destroy);
+                h.quits_app_on_close()
+            });
+            if quit == Some(true) {
+                unsafe { PostQuitMessage(0) };
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            let p = ud(hwnd) as *mut H;
+            if !p.is_null() {
+                drop(unsafe { Box::from_raw(p) });
+                set_ud(hwnd, 0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+// --- window creation / message loop ---
+
+pub struct WindowCfg<'a> {
+    pub class_name: &'a str,
+    pub title: &'a str,
+    pub width: i32,
+    pub height: i32,
+    pub owner: Option<Wnd>,
+}
+
+fn register_class<H: Handler>(name: &str) {
+    let cls = wide(name);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(wnd_proc::<H>),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: module(),
+        hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+    };
+    unsafe { RegisterClassExW(&wc) };
+}
+
+/// Register the class, create the window, build the handler (which creates its
+/// children), and store it. The returned window participates in `pump`.
+pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> Wnd {
+    register_class::<H>(cfg.class_name);
+    let cls = wide(cfg.class_name);
+    let title = wide(cfg.title);
+    let (style, parent) = match cfg.owner {
+        Some(o) => (WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN, o.0),
+        None => (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, null_mut()),
+    };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            cfg.width,
+            cfg.height,
+            parent,
+            null_mut(),
+            module(),
+            null(),
+        )
+    };
+    let boxed = Box::into_raw(Box::new(build(Wnd(hwnd)))) as isize;
+    set_ud(hwnd, boxed);
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+    Wnd(hwnd)
+}
+
+/// Run the shared message loop until WM_QUIT.
+pub fn pump() {
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+pub fn error_box(text: &str) {
+    with_wide_str(text, |t| {
+        with_wide_str("winaffin", |c| unsafe {
+            MessageBoxW(null_mut(), t, c, MB_OK | MB_ICONERROR)
+        })
+    });
+}
+
+pub fn run_as_admin() {
+    let mut path = [0u16; 260];
+    let n = unsafe { GetModuleFileNameW(null_mut(), path.as_mut_ptr(), path.len() as u32) };
+    if n == 0 {
+        return;
+    }
+    with_wide_str("runas", |verb| unsafe {
+        ShellExecuteW(null_mut(), verb, path.as_ptr(), null(), null(), SW_SHOW)
+    });
+}
+
+/// DPI for a window (fallback 96).
+pub fn dpi_for(w: Wnd) -> i32 {
+    let d = unsafe { GetDpiForWindow(w.0) } as i32;
+    if d == 0 { 96 } else { d }
+}
+
+/// Foreground window not owned by us, with its owning pid.
+pub fn foreground_window() -> Option<(Wnd, u32)> {
+    let fw = unsafe { GetForegroundWindow() };
+    if fw.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fw, &mut pid) };
+    Some((Wnd(fw), pid))
+}
+
+/// Set our own window's display affinity (hide-self toggle).
+pub fn set_self_affinity(w: Wnd, exclude: bool) {
+    let aff = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    unsafe { SetWindowDisplayAffinity(w.0, aff) };
+}
