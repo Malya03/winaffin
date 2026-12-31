@@ -9,6 +9,7 @@ mod ffi;
 mod pe;
 mod rules_ui;
 mod settings;
+mod settings_ui;
 mod theme;
 mod ui;
 mod win32_ui;

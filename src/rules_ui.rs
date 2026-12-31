@@ -9,7 +9,7 @@ use regex::Regex;
 use crate::settings::{AutoHideRule, RuleTarget, Settings};
 use crate::theme;
 use crate::win32_ui::{
-    self, Button, ComboBox, Edit, Event, Font, Handler, ListView, StatusStrip, Theme, Wnd,
+    self, Button, CheckBox, ComboBox, Edit, Event, Font, Handler, ListView, StatusStrip, Theme, Wnd,
     WindowCfg,
 };
 
@@ -20,6 +20,8 @@ const ID_TOGGLE: u16 = 203;
 const ID_REMOVE: u16 = 204;
 const ID_CLOSE: u16 = 205;
 const ID_LIST: u16 = 206;
+const ID_AUTO_UNHIDE: u16 = 207;
+const ID_TOGGLE_AUTO: u16 = 208;
 
 const PATTERN_CUE: &str = "Regex pattern, e.g. ^Private";
 
@@ -32,7 +34,9 @@ struct RulesDialog {
     combo: ComboBox,
     pattern: Edit,
     add_btn: Button,
+    chk_auto: CheckBox,
     toggle_btn: Button,
+    auto_btn: Button,
     remove_btn: Button,
     close_btn: Button,
     list: ListView,
@@ -53,13 +57,17 @@ impl RulesDialog {
         combo.select(0);
         let pattern = Edit::create(win, ID_PATTERN);
         let add_btn = Button::create(win, ID_ADD, "Add");
+        let chk_auto =
+            CheckBox::create(win, ID_AUTO_UNHIDE, "Auto-unhide when title stops matching");
         let toggle_btn = Button::create(win, ID_TOGGLE, "Toggle");
+        let auto_btn = Button::create(win, ID_TOGGLE_AUTO, "Toggle Auto-Unhide");
         let remove_btn = Button::create(win, ID_REMOVE, "Remove");
         let close_btn = Button::create(win, ID_CLOSE, "Close");
         let list = ListView::create(win, ID_LIST);
         list.insert_column(0, "Enabled", scale(dpi, 86));
         list.insert_column(1, "Target", scale(dpi, 90));
-        list.insert_column(2, "Pattern", scale(dpi, 300));
+        list.insert_column(2, "Auto-unhide", scale(dpi, 110));
+        list.insert_column(3, "Pattern", scale(dpi, 300));
         let info = StatusStrip::create(win, 0);
 
         if settings.borrow().hide_self {
@@ -70,7 +78,9 @@ impl RulesDialog {
             combo,
             pattern,
             add_btn,
+            chk_auto,
             toggle_btn,
+            auto_btn,
             remove_btn,
             close_btn,
             list,
@@ -107,7 +117,9 @@ impl RulesDialog {
             self.combo.wnd(),
             self.pattern.wnd(),
             self.add_btn.wnd(),
+            self.chk_auto.wnd(),
             self.toggle_btn.wnd(),
+            self.auto_btn.wnd(),
             self.remove_btn.wnd(),
             self.close_btn.wnd(),
             self.list.wnd(),
@@ -119,8 +131,8 @@ impl RulesDialog {
         let theme = win32_ui::make_theme(self.dark);
         theme::apply_window(self.win.raw(), self.dark);
         self.win.set_class_bg(theme.bg);
-        self.list.apply_theme(theme);
-        self.combo.wnd().set_cfd_theme(self.dark);
+        self.list.apply_theme(theme, self.dark);
+        self.combo.apply_theme(self.dark);
         self.pattern.wnd().set_cfd_theme(self.dark);
         self.win.invalidate();
         for w in self.children() {
@@ -149,7 +161,10 @@ impl RulesDialog {
         let pat_w = w - pat_x - add_w - 2 * gap - m;
         self.pattern.wnd().move_to(pat_x, row_y, pat_w, row_h);
         self.add_btn.wnd().move_to(w - m - add_w, row_y, add_w, row_h);
-        let mut y = row_y + row_h + m;
+        let mut y = row_y + row_h + gap;
+
+        self.chk_auto.wnd().move_to(m, y, w - 2 * m, scale(self.dpi, 22));
+        y += scale(self.dpi, 22) + gap;
 
         let info_h = scale(self.dpi, 20);
         self.info.wnd().move_to(0, y, w, info_h);
@@ -163,7 +178,10 @@ impl RulesDialog {
         let bw = scale(self.dpi, 90);
         let by = h - m - btn_h;
         self.toggle_btn.wnd().move_to(m, by, bw, btn_h);
-        self.remove_btn.wnd().move_to(m + bw + gap, by, bw, btn_h);
+        let auto_x = m + bw + gap;
+        let auto_w = win32_ui::text_width(&self.font, &self.auto_btn.wnd().text()) + scale(self.dpi, 24);
+        self.auto_btn.wnd().move_to(auto_x, by, auto_w, btn_h);
+        self.remove_btn.wnd().move_to(auto_x + auto_w + gap, by, bw, btn_h);
         self.close_btn.wnd().move_to(w - m - bw, by, bw, btn_h);
     }
 
@@ -176,9 +194,10 @@ impl RulesDialog {
         }
         self.list.set_column_width(0, scale(self.dpi, 86));
         self.list.set_column_width(1, scale(self.dpi, 90));
-        let fixed = scale(self.dpi, 86 + 90);
+        self.list.set_column_width(2, scale(self.dpi, 110));
+        let fixed = scale(self.dpi, 86 + 90 + 110);
         let pat_w = (cw - fixed).max(scale(self.dpi, 160));
-        self.list.set_column_width(2, pat_w);
+        self.list.set_column_width(3, pat_w);
     }
 
     fn populate(&self) {
@@ -190,7 +209,13 @@ impl RulesDialog {
             self.list
                 .insert_row(r, if rule.enabled { "Yes" } else { "No" });
             self.list.set_cell(r, 1, rule.target.label());
-            self.list.set_cell(r, 2, &rule.pattern);
+            let auto = match rule.target {
+                RuleTarget::Window if rule.auto_unhide => "Yes",
+                RuleTarget::Window => "No",
+                RuleTarget::Process => "-",
+            };
+            self.list.set_cell(r, 2, auto);
+            self.list.set_cell(r, 3, &rule.pattern);
         }
         self.list.set_redraw(true);
         self.list.wnd().invalidate();
@@ -199,6 +224,42 @@ impl RulesDialog {
 
     fn selected(&self) -> Option<usize> {
         self.list.selected_indices().first().copied()
+    }
+
+    fn target(&self) -> RuleTarget {
+        if self.combo.selected() == 1 {
+            RuleTarget::Process
+        } else {
+            RuleTarget::Window
+        }
+    }
+
+    /// Only a title can stop matching, so Process rules have no auto-unhide.
+    fn on_target(&self) {
+        let window = self.target() == RuleTarget::Window;
+        if !window {
+            self.chk_auto.set_checked(false);
+        }
+        self.chk_auto.wnd().enable(window);
+    }
+
+    fn on_toggle_auto(&self) {
+        let Some(i) = self.selected() else {
+            self.info.set_text("Select a rule first.");
+            return;
+        };
+        {
+            let mut s = self.settings.borrow_mut();
+            let Some(rule) = s.rules.get_mut(i) else { return };
+            if rule.target == RuleTarget::Process {
+                self.info.set_text("Only Window rules can auto-unhide.");
+                return;
+            }
+            rule.auto_unhide = !rule.auto_unhide;
+        }
+        self.settings.borrow().save();
+        self.populate();
+        self.list.set_selection(i, true, true);
     }
 
     fn on_add(&self) {
@@ -211,15 +272,10 @@ impl RulesDialog {
             self.info.set_text(&format!("Invalid regex: {e}"));
             return;
         }
-        let target = if self.combo.selected() == 1 {
-            RuleTarget::Process
-        } else {
-            RuleTarget::Window
-        };
         self.settings
             .borrow_mut()
             .rules
-            .push(AutoHideRule::new(target, pat, true));
+            .push(AutoHideRule::new(self.target(), pat, self.chk_auto.is_checked()));
         self.settings.borrow().save();
         self.pattern.set_text("");
         self.populate();
@@ -267,7 +323,9 @@ impl Handler for RulesDialog {
         match ev {
             Event::Resize => self.layout(),
             Event::Command(ID_ADD) => self.on_add(),
+            Event::Command(ID_COMBO) => self.on_target(),
             Event::Command(ID_TOGGLE) => self.on_toggle(),
+            Event::Command(ID_TOGGLE_AUTO) => self.on_toggle_auto(),
             Event::Command(ID_REMOVE) => self.on_remove(),
             Event::Command(ID_CLOSE) => self.win.destroy(),
             Event::ThemeChanged => {
@@ -285,8 +343,8 @@ pub fn open(owner: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> Wnd {
     let cfg = WindowCfg {
         class_name: "WinAffinRulesWindow",
         title: "Auto-Hide Rules",
-        width: 560,
-        height: 420,
+        width: 600,
+        height: 450,
         owner: Some(owner),
     };
     win32_ui::spawn(cfg, move |hwnd| RulesDialog::new(hwnd, settings, dark))

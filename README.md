@@ -22,16 +22,20 @@ result is a single self-contained `.exe`.
   owning `conhost.exe` so consoles can be hidden too.
 - **Hide by process** — hide every visible window of a selected process at once.
 - **Regex auto-hide rules** — match windows by title or process name; rules are persisted as
-  pretty JSON at `%APPDATA%\winaffin\settings.json` and re-applied automatically.
+  pretty JSON at `%APPDATA%\winaffin\settings.json` and re-applied automatically. A Window rule
+  can also unhide a window again once its title stops matching; windows you hid yourself are
+  never unhidden by a rule.
 - **Watchdog** — periodically re-applies affinity so windows stay hidden if they recreate or
   reset their capture state.
-- **Global hotkey** `Ctrl+Shift+H` to hide / unhide the window you are currently using.
+- **Global hotkey** (`Ctrl+Shift+H` by default) to hide / unhide the window you are currently using.
+- **Settings window** to change or disable the hotkey and to pick the row highlight colors for the
+  dark and the light theme.
 - **System tray** — minimize to the notification area and restore from it.
 - **Automatic Light/Dark theme sync** — follows the Windows app theme live
   (`WM_SETTINGCHANGE` / `SetWindowTheme`).
 - **DPI-aware** — Per-Monitor-V2 awareness with a layout that scales to the window's DPI.
 - **Row highlighting** — hidden windows are tinted: green for those hidden by this winaffin
-  session, blue for those that were already hidden or hide themselves.
+  session and blue for those that were already hidden or hide themselves.
 - **Filter box** to quickly narrow the window list by title or process.
 
 ## Requirements & limitations
@@ -95,8 +99,8 @@ cargo test
    Auto-hide rules skip a window you unhid until you press **Refresh**.
 4. Use **Auto-Hide Rules** to add regex rules that hide matching windows automatically, and
    **Watchdog** to keep them hidden over time.
-5. Press `Ctrl+Shift+H` to hide or unhide the active window. **Hide to Tray** sends winaffin to the
-   tray; click its icon to bring it back.
+5. Press `Ctrl+Shift+H` (change it in **Settings...**) to hide or unhide the active window.
+   **Hide to Tray** sends winaffin to the tray; click its icon to bring it back.
 
 ## License
 

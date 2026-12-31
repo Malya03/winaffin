@@ -19,9 +19,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect,
     FrameRect, GetDC,
-    GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Polygon, ReleaseDC,
+    GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Polygon, RedrawWindow, ReleaseDC,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, NULL_PEN,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, RDW_ALLCHILDREN, RDW_INVALIDATE, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, NULL_PEN,
     PS_SOLID,
 };
 use windows_sys::Win32::System::SystemServices::SS_OWNERDRAW;
@@ -31,21 +31,28 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Controls::{
     ImageList_Create, ImageList_Destroy, ImageList_Draw, ImageList_GetIconSize,
-    ImageList_ReplaceIcon, SetWindowTheme, I_IMAGENONE, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT,
-    CDDS_PREPAINT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    ImageList_ReplaceIcon, SetWindowTheme, I_IMAGENONE, CDDS_ITEMPREPAINT,
+    CDDS_POSTPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
     CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, ILD_TRANSPARENT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL,
+    COMBOBOXINFO, GetComboBoxInfo, HDM_GETITEMCOUNT, LVM_GETITEMCOUNT, LVM_GETITEMSTATE,
+    LVM_GETITEMTEXTW, LVM_GETSUBITEMRECT, ODS_DISABLED,
     DRAWITEMSTRUCT, HDITEMW, HDI_TEXT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK, LVCF_SUBITEM,
-    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVIS_FOCUSED,
+    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVITEMW, LVIS_FOCUSED,
     LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETCOLUMNWIDTH, LVM_GETHEADER,
-    LVM_GETIMAGELIST, LVM_GETITEMRECT, LVM_GETITEMW, LVM_REDRAWITEMS,
+    LVM_GETIMAGELIST, LVM_GETITEMRECT, LVM_GETITEMW, LVN_ITEMCHANGED,
     LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
-    LVM_SETCOLUMNWIDTH, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_FOCUSED, LVNI_SELECTED,
+    LVM_SETCOLUMNWIDTH, LVNI_FOCUSED, LVNI_SELECTED,
     LVN_COLUMNCLICK, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVSIL_SMALL, NMCUSTOMDRAW, NMHDR,
     NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_STATIC,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_SNAPSHOT,
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, GetWindowSubclass, SetWindowSubclass, SHGetFileInfoW, Shell_NotifyIconW,
     ShellExecuteW, NIF_ICON, NIF_MESSAGE,
@@ -68,19 +75,32 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
     WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
+    WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CBN_SELCHANGE, DLGC_WANTALLKEYS, PostMessageW,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
     WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::ffi::{from_wide, wide, OwnedHandle, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+use crate::ffi::{
+    from_wide, wide, OwnedHandle, WinError, WinResult, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
+use crate::theme;
 
 const WM_TRAY: u32 = WM_APP + 1;
+/// Posted by a HotkeyBox: wparam = key (0 if cancelled), lparam = MOD_* flags.
+const WM_SHORTCUT: u32 = WM_APP + 2;
 const TRAY_UID: u32 = 1;
 const SUBCLASS_ID: usize = 1;
 
 // Owner-draw control tags stored in each control's GWLP_USERDATA.
 const TAG_CHECKBOX: isize = 0b10;
 const TAG_CHECKED: isize = 0b01;
+const TAG_HOTKEY: isize = 0b100;
+const TAG_CAPTURING: isize = 0b1000;
+const TAG_LABEL: isize = 0b1_0000;
+/// The swatch's COLORREF sits above the tag bits.
+const TAG_SWATCH: isize = 0b10_0000;
+const SWATCH_SHIFT: u32 = 8;
 
 // Edit control messages (not re-exported by windows-sys in a stable path).
 const EM_SETMARGINS: u32 = 0x00D3;
@@ -175,6 +195,8 @@ pub enum Event {
     ColumnClick(i32),
     Timer(u32),
     Hotkey,
+    /// A HotkeyBox captured (MOD_* flags, key), or was cancelled.
+    Shortcut(Option<(u32, u32)>),
     TrayLeft,
     TrayRight,
     ThemeChanged,
@@ -186,9 +208,10 @@ pub enum Event {
 pub trait Handler: 'static {
     fn on_event(&mut self, ev: Event);
     fn theme(&self) -> Theme;
-    /// Background of an unselected list row.
-    fn row_bg(&self, _row: usize) -> u32 {
-        self.theme().ctrl_bg
+    /// Background and text of an unselected list row.
+    fn row_colors(&self, _row: usize) -> (u32, u32) {
+        let theme = self.theme();
+        (theme.ctrl_bg, theme.text)
     }
     fn quits_app_on_close(&self) -> bool {
         true
@@ -249,6 +272,13 @@ impl Wnd {
     pub fn invalidate(self) {
         unsafe { InvalidateRect(self.0, null(), 1) };
     }
+    /// Repaint the window and all its controls.
+    pub fn redraw_all(self) {
+        unsafe { RedrawWindow(self.0, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN) };
+    }
+    pub fn enable(self, on: bool) {
+        unsafe { EnableWindow(self.0, on as _) };
+    }
     pub fn destroy(self) {
         unsafe { DestroyWindow(self.0) };
     }
@@ -275,8 +305,11 @@ impl Wnd {
     pub fn kill_timer(self, id: u32) {
         unsafe { KillTimer(self.0, id as usize) };
     }
-    pub fn register_hotkey(self, id: i32, mods: u32, vk: u32) {
-        unsafe { RegisterHotKey(self.0, id, mods, vk) };
+    pub fn register_hotkey(self, id: i32, mods: u32, vk: u32) -> WinResult<()> {
+        match unsafe { RegisterHotKey(self.0, id, mods | MOD_NOREPEAT, vk) } {
+            0 => Err(WinError::last()),
+            _ => Ok(()),
+        }
     }
     pub fn unregister_hotkey(self, id: i32) {
         unsafe { UnregisterHotKey(self.0, id) };
@@ -451,6 +484,9 @@ control!(Edit);
 control!(CheckBox);
 control!(ComboBox);
 control!(StatusStrip);
+control!(Label);
+control!(Swatch);
+control!(HotkeyBox);
 control!(ListView);
 
 impl Button {
@@ -538,6 +574,99 @@ impl ComboBox {
     pub fn select(self, i: usize) {
         self.0.send(CB_SETCURSEL, i, 0);
     }
+    /// Theme the field and its drop-down, a separate window with its own scrollbar.
+    pub fn apply_theme(self, dark: bool) {
+        self.0.set_cfd_theme(dark);
+        let mut info: COMBOBOXINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<COMBOBOXINFO>() as u32;
+        if unsafe { GetComboBoxInfo(self.0 .0, &mut info) } != 0 {
+            theme::set_explorer_theme(info.hwndList, dark);
+        }
+    }
+}
+
+impl Label {
+    pub fn create(parent: Wnd, text: &str) -> Label {
+        let l = Label(create(parent, "Static", text, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW as u32, 0));
+        set_ud(l.0 .0, TAG_LABEL);
+        l
+    }
+}
+
+/// A color preview showing sample text the way a list row would.
+impl Swatch {
+    pub fn create(parent: Wnd) -> Swatch {
+        Swatch(create(parent, "Static", "Sample", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW as u32, 0))
+    }
+    pub fn set_color(self, color: u32) {
+        set_ud(self.0 .0, TAG_SWATCH | (color as isize) << SWATCH_SHIFT);
+        self.0.invalidate();
+    }
+}
+
+/// A button that records the next key combination and reports it to its parent
+/// as Event::Shortcut. Esc or losing the focus cancels.
+impl HotkeyBox {
+    pub fn create(parent: Wnd, id: u16) -> HotkeyBox {
+        let b = HotkeyBox(Button::create(parent, id, "").wnd());
+        set_ud(b.0 .0, TAG_HOTKEY);
+        unsafe { SetWindowSubclass(b.0 .0, Some(hotkey_subclass), SUBCLASS_ID, 0) };
+        b
+    }
+    pub fn capture(self) {
+        set_ud(self.0 .0, TAG_HOTKEY | TAG_CAPTURING);
+        self.0.set_text("Press shortcut...");
+        unsafe { SetFocus(self.0 .0) };
+        self.0.invalidate();
+    }
+}
+
+extern "system" fn hotkey_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _refdata: usize,
+) -> LRESULT {
+    // Posted, not sent: the focus can change while the parent handles an event.
+    let finish = |vk: usize, mods: u32| {
+        set_ud(hwnd, TAG_HOTKEY);
+        unsafe { PostMessageW(GetAncestor(hwnd, GA_ROOT), WM_SHORTCUT, vk, mods as LPARAM) };
+    };
+    if ud(hwnd) & TAG_CAPTURING != 0 {
+        match msg {
+            WM_GETDLGCODE => return DLGC_WANTALLKEYS as LRESULT,
+            // Print Screen only ever sends the key-up.
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP
+                if msg != WM_KEYUP || wp == VK_SNAPSHOT as usize =>
+            {
+                let vk = wp as u16;
+                if !matches!(vk, VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN) {
+                    let down = |vk: u16| unsafe { GetKeyState(vk as i32) } < 0;
+                    let mut mods = 0;
+                    for (key, flag) in [
+                        (VK_CONTROL, MOD_CONTROL),
+                        (VK_SHIFT, MOD_SHIFT),
+                        (VK_MENU, MOD_ALT),
+                        (VK_LWIN, MOD_WIN),
+                        (VK_RWIN, MOD_WIN),
+                    ] {
+                        if down(key) {
+                            mods |= flag;
+                        }
+                    }
+                    let cancel = vk == VK_ESCAPE && mods == 0;
+                    finish(if cancel { 0 } else { wp }, mods);
+                }
+                return 0;
+            }
+            WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR => return 0,
+            WM_KILLFOCUS => finish(0, 0),
+            _ => {}
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
 impl StatusStrip {
@@ -677,13 +806,25 @@ impl ListView {
             self.0.send(LVM_SETITEMW, 0, &it as *const LVITEMW as LPARAM);
         });
     }
-    /// Repaint a whole row: set_cell only repaints the cell it changes.
+    /// Repaint a whole row: the list itself only repaints a changed cell, and
+    /// may leave out the strip before the icon.
     pub fn redraw_row(self, row: usize) {
-        self.0.send(LVM_REDRAWITEMS, row, row as LPARAM);
+        let mut rc = self.item_rect(row, LVIR_BOUNDS);
+        rc.left = 0;
+        rc.right = rc.right.max(self.client_width());
+        unsafe { InvalidateRect(self.0 .0, &rc, 0) };
     }
     fn item_rect(self, row: usize, part: u32) -> RECT {
         let mut rc = RECT { left: part as i32, top: 0, right: 0, bottom: 0 };
         self.0.send(LVM_GETITEMRECT, row, &mut rc as *mut RECT as LPARAM);
+        rc
+    }
+    fn cell_rect(self, row: usize, col: i32) -> RECT {
+        if col == 0 {
+            return self.item_rect(row, LVIR_LABEL); // "bounds" would be the whole row
+        }
+        let mut rc = RECT { left: LVIR_BOUNDS as i32, top: col, right: 0, bottom: 0 };
+        self.0.send(LVM_GETSUBITEMRECT, row, &mut rc as *mut RECT as LPARAM);
         rc
     }
     pub fn selected_indices(self) -> Vec<usize> {
@@ -710,17 +851,13 @@ impl ListView {
             .send(LVM_SETITEMSTATE, row, &it as *const LVITEMW as LPARAM);
     }
 
-    /// Apply list background/text colors. The list and its header carry no
-    /// visual-style theme so the Explorer theme can't draw faint column
-    /// guidelines down the whole client (rows and the empty area below them).
-    /// Row colours come from the LVM_SET*COLOR calls, the selection from
-    /// list_item_customdraw, and the header is fully owner-drawn. Trade-off:
-    /// the list scrollbar is the classic (non-dark) one.
-    pub fn apply_theme(self, theme: Theme) {
+    /// The list gets the Explorer style for its scrollbar only. That style also
+    /// draws faint column guidelines down the client, so rows are fully
+    /// owner-drawn and the area below them is repainted (see list_customdraw).
+    /// The header is owner-drawn too and carries no style.
+    pub fn apply_theme(self, theme: Theme, dark: bool) {
         self.0.send(LVM_SETBKCOLOR, 0, theme.ctrl_bg as LPARAM);
-        self.0.send(LVM_SETTEXTBKCOLOR, 0, theme.ctrl_bg as LPARAM);
-        self.0.send(LVM_SETTEXTCOLOR, 0, theme.text as LPARAM);
-        self.0.disable_theme();
+        theme::set_explorer_theme(self.0 .0, dark);
         let hdr = self.header();
         if !hdr.is_null() {
             Wnd(hdr).disable_theme();
@@ -909,7 +1046,39 @@ fn draw_push_button(dis: &DRAWITEMSTRUCT, theme: Theme) {
     draw_focus(dis, 3);
 }
 
+fn draw_hotkey_box(dis: &DRAWITEMSTRUCT, theme: Theme, capturing: bool) {
+    fill(dis.hDC, &dis.rcItem, theme.ctrl_bg);
+    let border = if capturing { theme.sel_bg } else { theme.btn_border };
+    frame(dis.hDC, &dis.rcItem, border);
+    draw_text(
+        dis.hDC,
+        &Wnd(dis.hwndItem).text(),
+        &dis.rcItem,
+        theme.text,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        control_font(dis.hwndItem),
+    );
+    draw_focus(dis, 3);
+}
+
+/// A label, or with `color` a swatch.
+fn draw_static(dis: &DRAWITEMSTRUCT, theme: Theme, color: Option<u32>) {
+    fill(dis.hDC, &dis.rcItem, color.unwrap_or(theme.bg));
+    if color.is_some() {
+        frame(dis.hDC, &dis.rcItem, theme.btn_border);
+    }
+    draw_text(
+        dis.hDC,
+        &Wnd(dis.hwndItem).text(),
+        &dis.rcItem,
+        color.map_or(theme.text, |bg| theme::readable_text(bg, theme.text)),
+        if color.is_some() { DT_CENTER } else { DT_LEFT } | DT_VCENTER | DT_SINGLELINE,
+        control_font(dis.hwndItem),
+    );
+}
+
 fn draw_checkbox(dis: &DRAWITEMSTRUCT, theme: Theme, checked: bool) {
+    let text_color = if dis.itemState & ODS_DISABLED != 0 { theme.btn_border } else { theme.text };
     fill(dis.hDC, &dis.rcItem, theme.bg);
     let rc = dis.rcItem;
     let h = rc.bottom - rc.top;
@@ -931,7 +1100,7 @@ fn draw_checkbox(dis: &DRAWITEMSTRUCT, theme: Theme, checked: bool) {
             POINT { x: bx + box_sz * 42 / 100, y: by + box_sz * 72 / 100 },
             POINT { x: bx + box_sz * 78 / 100, y: by + box_sz * 28 / 100 },
         ];
-        polyline(dis.hDC, &pts, theme.text, (box_sz / 7).max(2));
+        polyline(dis.hDC, &pts, text_color, (box_sz / 7).max(2));
     }
     let label_rc = RECT {
         left: bx + box_sz + 6,
@@ -944,7 +1113,7 @@ fn draw_checkbox(dis: &DRAWITEMSTRUCT, theme: Theme, checked: bool) {
         dis.hDC,
         &text,
         &label_rc,
-        theme.text,
+        text_color,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         control_font(dis.hwndItem),
     );
@@ -976,54 +1145,64 @@ fn draw_status(dis: &DRAWITEMSTRUCT, theme: Theme) {
 
 fn draw_owner_item(dis: &DRAWITEMSTRUCT, theme: Theme) {
     if dis.CtlType == ODT_BUTTON {
-        if ud(dis.hwndItem) & TAG_CHECKBOX != 0 {
-            draw_checkbox(dis, theme, ud(dis.hwndItem) & TAG_CHECKED != 0);
+        let tag = ud(dis.hwndItem);
+        if tag & TAG_CHECKBOX != 0 {
+            draw_checkbox(dis, theme, tag & TAG_CHECKED != 0);
+        } else if tag & TAG_HOTKEY != 0 {
+            draw_hotkey_box(dis, theme, tag & TAG_CAPTURING != 0);
         } else {
             draw_push_button(dis, theme);
         }
     } else if dis.CtlType == ODT_STATIC {
-        draw_status(dis, theme);
+        let tag = ud(dis.hwndItem);
+        if tag & TAG_SWATCH != 0 {
+            draw_static(dis, theme, Some((tag >> SWATCH_SHIFT) as u32 & 0xFF_FFFF));
+        } else if tag & TAG_LABEL != 0 {
+            draw_static(dis, theme, None);
+        } else {
+            draw_status(dis, theme);
+        }
     }
 }
 
 // --- list item + header custom draw ---
 
-fn list_item_customdraw(lp: LPARAM, h: &impl Handler) -> LRESULT {
-    let cd = unsafe { &mut *(lp as *mut NMLVCUSTOMDRAW) };
-    let theme = h.theme();
-    let row = cd.nmcd.dwItemSpec;
-    match cd.nmcd.dwDrawStage {
-        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+fn list_customdraw(lp: LPARAM, h: &impl Handler) -> LRESULT {
+    let cd = unsafe { &*(lp as *const NMLVCUSTOMDRAW) }.nmcd;
+    let list = ListView(Wnd(cd.hdr.hwndFrom));
+    match cd.dwDrawStage {
+        CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT,
         CDDS_ITEMPREPAINT => {
-            // The list carries no visual-style theme (so it draws no column
-            // guidelines), which also means we must colour the selection row
-            // ourselves — the theme no longer does it.
-            if cd.nmcd.uItemState & CDIS_SELECTED != 0 {
-                cd.clrText = theme.sel_text as COLORREF;
-                cd.clrTextBk = theme.sel_bg as COLORREF;
-            } else {
-                cd.clrText = theme.text as COLORREF;
-                cd.clrTextBk = h.row_bg(row) as COLORREF;
-                if cd.clrTextBk != theme.ctrl_bg {
-                    return CDRF_NOTIFYPOSTPAINT as LRESULT;
-                }
-            }
-            CDRF_DODEFAULT as LRESULT
+            draw_list_row(list, &cd, h);
+            CDRF_SKIPDEFAULT as LRESULT
         }
-        // Only tinted rows get here (see above).
-        CDDS_ITEMPOSTPAINT => {
-            tint_icon_cell(ListView(Wnd(cd.nmcd.hdr.hwndFrom)), cd.nmcd.hdc, row, h.row_bg(row));
+        CDDS_POSTPAINT => {
+            // Cover the guidelines below the last row.
+            let (right, bottom) = list.0.client_size();
+            let top = match list.0.send(LVM_GETITEMCOUNT, 0, 0) {
+                0 => Wnd(list.header()).client_size().1,
+                n => list.item_rect(n as usize - 1, LVIR_BOUNDS).bottom,
+            };
+            if top < bottom {
+                fill(cd.hdc, &RECT { left: 0, top, right, bottom }, h.theme().ctrl_bg);
+            }
             CDRF_DODEFAULT as LRESULT
         }
         _ => CDRF_DODEFAULT as LRESULT,
     }
 }
 
-/// clrTextBk colors the text cells only: repaint the strip left of the first
-/// label, icon included, so the tint covers the whole row.
-fn tint_icon_cell(list: ListView, hdc: HDC, row: usize, bg: u32) {
+fn draw_list_row(list: ListView, cd: &NMCUSTOMDRAW, h: &impl Handler) {
+    let (hdc, row) = (cd.hdc, cd.dwItemSpec);
+    // Not CDIS_SELECTED: the selection stays visible while a button has the focus.
+    let (bg, fg) = if list.0.send(LVM_GETITEMSTATE, row, LVIS_SELECTED as LPARAM) != 0 {
+        let theme = h.theme();
+        (theme.sel_bg, theme.sel_text)
+    } else {
+        h.row_colors(row)
+    };
     let mut rc = list.item_rect(row, LVIR_BOUNDS);
-    rc.right = list.item_rect(row, LVIR_LABEL).left;
+    rc.right = rc.right.max(list.client_width());
     fill(hdc, &rc, bg);
 
     let mut it: LVITEMW = unsafe { std::mem::zeroed() };
@@ -1036,6 +1215,28 @@ fn tint_icon_cell(list: ListView, hdc: HDC, row: usize, bg: u32) {
         let x = list.item_rect(row, LVIR_ICON).left;
         let y = rc.top + (rc.bottom - rc.top - cy) / 2;
         unsafe { ImageList_Draw(images, it.iImage, hdc, x, y, ILD_TRANSPARENT) };
+    }
+
+    let pad = 6 * dpi_for(list.0) / 96;
+    let mut buf = [0u16; 512];
+    unsafe {
+        SetBkMode(hdc, 1); // TRANSPARENT
+        SetTextColor(hdc, fg as COLORREF);
+    }
+    for col in 0..Wnd(list.header()).send(HDM_GETITEMCOUNT, 0, 0) as i32 {
+        it.iSubItem = col;
+        it.pszText = buf.as_mut_ptr();
+        it.cchTextMax = buf.len() as i32;
+        let n = list.0.send(LVM_GETITEMTEXTW, row, &mut it as *mut LVITEMW as LPARAM);
+        let mut cell = list.cell_rect(row, col);
+        cell.left += if col == 0 { pad / 3 } else { pad };
+        cell.right -= pad;
+        let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+        unsafe { DrawTextW(hdc, buf.as_ptr(), n as i32, &mut cell, flags) };
+    }
+    if cd.uItemState & CDIS_FOCUS != 0 {
+        rc.left = list.item_rect(row, LVIR_LABEL).left;
+        unsafe { DrawFocusRect(hdc, &rc) };
     }
 }
 
@@ -1128,9 +1329,10 @@ fn handler_ref<'a, H: Handler>(hwnd: HWND) -> Option<&'a mut H> {
 extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
-            // Clicks and text edits only; Edit also reports focus and pre-paint.
+            // Clicks, text edits and ComboBox choices only; controls also report
+            // focus and pre-paint.
             let code = (wp >> 16) as u32 & 0xFFFF;
-            if !matches!(code, BN_CLICKED | BN_DOUBLECLICKED | EN_CHANGE) {
+            if !matches!(code, BN_CLICKED | BN_DOUBLECLICKED | EN_CHANGE | CBN_SELCHANGE) {
                 return 0;
             }
             let id = (wp & 0xFFFF) as u16;
@@ -1150,7 +1352,13 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             if get_class(nm.hwndFrom) == "SysListView32" {
                 if nm.code == NM_CUSTOMDRAW {
                     if let Some(h) = handler_ref::<H>(hwnd) {
-                        return list_item_customdraw(lp, h);
+                        return list_customdraw(lp, h);
+                    }
+                }
+                if nm.code == LVN_ITEMCHANGED {
+                    let nlv = unsafe { &*(lp as *const NMLISTVIEW) };
+                    if nlv.uChanged & LVIF_STATE != 0 && nlv.iItem >= 0 {
+                        ListView(Wnd(nm.hwndFrom)).redraw_row(nlv.iItem as usize);
                     }
                 }
                 if nm.code == LVN_COLUMNCLICK {
@@ -1219,6 +1427,12 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 } else if ev == 0x0203 || ev == 0x0202 {
                     h.on_event(Event::TrayLeft);
                 }
+            }
+            0
+        }
+        WM_SHORTCUT => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                h.on_event(Event::Shortcut((wp != 0).then_some((lp as u32, wp as u32))));
             }
             0
         }
@@ -1383,6 +1597,22 @@ pub fn error_box(text: &str) {
             MessageBoxW(null_mut(), t, c, MB_OK | MB_ICONERROR)
         })
     });
+}
+
+/// Let the user pick a color, starting from `initial`; None if cancelled.
+/// `custom` fills the first custom color boxes.
+pub fn pick_color(owner: Wnd, initial: u32, custom: &[u32]) -> Option<u32> {
+    let mut boxes = [0xFF_FFFF; 16];
+    for (slot, &color) in boxes.iter_mut().zip(custom) {
+        *slot = color;
+    }
+    let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+    cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+    cc.hwndOwner = owner.0;
+    cc.rgbResult = initial;
+    cc.lpCustColors = boxes.as_mut_ptr();
+    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+    (unsafe { ChooseColorW(&mut cc) } != 0).then_some(cc.rgbResult)
 }
 
 /// Start an elevated copy with `args`; false if it failed or UAC was declined.

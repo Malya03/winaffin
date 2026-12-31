@@ -35,6 +35,10 @@ fn main() {
         // Resolve imported DLLs from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32),
         // so a DLL planted next to the .exe is not loaded.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        if !cfg!(windows) {
+            // The CRT from cargo-xwin comes without its PDBs (LNK4099).
+            println!("cargo:rustc-link-arg-bins=/IGNORE:4099");
+        }
 
         write_rc(&rc, ICON_RC);
         let res = out_dir.join("winaffin.res");

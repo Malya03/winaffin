@@ -59,6 +59,33 @@ pub fn palette(dark: bool) -> Palette {
     }
 }
 
+/// WCAG relative luminance of a COLORREF.
+fn luminance(color: u32) -> f32 {
+    let channel = |shift: u32| {
+        let v = (color >> shift & 0xFF) as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
+}
+
+fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `preferred` if it is readable on `bg` (WCAG AA), else black or white.
+pub fn readable_text(bg: u32, preferred: u32) -> u32 {
+    const BLACK: u32 = rgb(0, 0, 0);
+    const WHITE: u32 = rgb(255, 255, 255);
+    if contrast(bg, preferred) >= 4.5 {
+        preferred
+    } else if contrast(bg, BLACK) >= contrast(bg, WHITE) {
+        BLACK
+    } else {
+        WHITE
+    }
+}
+
 /// Read HKCU AppsUseLightTheme: 0 => dark, 1 => light (default light on error).
 pub fn system_is_dark() -> bool {
     let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
@@ -111,19 +138,44 @@ pub fn apply_window(hwnd: HWND, dark: bool) {
         }
     }
 
-    let theme = if dark {
-        wide("DarkMode_Explorer")
-    } else {
-        wide("Explorer")
-    };
+    set_explorer_theme(hwnd, dark);
+}
+
+/// Explorer's visual style, which includes the flat Windows 10/11 scrollbar.
+/// Dark mode has to be allowed first: SetWindowTheme makes the control reload
+/// its theme (WM_THEMECHANGED) right away.
+pub fn set_explorer_theme(hwnd: HWND, dark: bool) {
+    if let Some(ux) = load_library("uxtheme.dll") {
+        allow_dark_for_window(ux, hwnd, dark);
+    }
+    let theme = wide(if dark { "DarkMode_Explorer" } else { "Explorer" });
     unsafe { SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null()) };
 }
 
-/// uxtheme ordinal 133 AllowDarkModeForWindow(hwnd, allow); also used per child.
-pub fn allow_dark_for_window(ux: windows_sys::Win32::Foundation::HMODULE, hwnd: HWND, dark: bool) {
+/// uxtheme ordinal 133 AllowDarkModeForWindow(hwnd, allow).
+fn allow_dark_for_window(ux: windows_sys::Win32::Foundation::HMODULE, hwnd: HWND, dark: bool) {
     if let Some(p) = proc_by_ordinal(ux, 133) {
         type AllowDarkModeForWindow = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
         let f: AllowDarkModeForWindow = unsafe { std::mem::transmute(p) };
         unsafe { f(hwnd, dark as BOOL) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_readable_on_any_color() {
+        for dark in [false, true] {
+            let p = palette(dark);
+            for bg in [p.ctrl_bg, p.hidden_bg, p.session_bg] {
+                assert_eq!(readable_text(bg, p.text), p.text);
+            }
+            for i in 0..4096u32 {
+                let bg = rgb((i >> 8) as u8 * 17, (i >> 4 & 15) as u8 * 17, (i & 15) as u8 * 17);
+                assert!(contrast(bg, readable_text(bg, p.text)) >= 4.5, "{bg:06X}");
+            }
+        }
     }
 }

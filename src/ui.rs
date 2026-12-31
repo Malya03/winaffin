@@ -10,12 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_TIMEOUT, HWND};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT};
 
 use crate::affinity::{self, AffinityStatus};
 use crate::ffi::WinError;
 use crate::rules_ui;
-use crate::settings::{RuleTarget, Settings};
+use crate::settings::Settings;
+use crate::settings_ui;
 use crate::theme;
 use crate::win32_ui::{
     self, Button, CheckBox, Edit, Event, Font, Handler, ImageList, ListView, SortOrder,
@@ -44,6 +44,7 @@ const ID_REFRESH: u16 = 114;
 const ID_RUNAS: u16 = 115;
 const ID_HIDE_TRAY: u16 = 116;
 const ID_RULES: u16 = 117;
+const ID_SETTINGS: u16 = 118;
 // Search + checkbox ids.
 const ID_SEARCH: u16 = 100;
 const ID_LIST: u16 = 101;
@@ -59,9 +60,8 @@ const ID_TRAY_EXIT: u16 = 132;
 
 const TIMER_WATCHDOG: u32 = 1;
 const TIMER_REFRESH: u32 = 2;
-const HOTKEY_TOGGLE: i32 = 1;
 
-const BTN_LABELS: [(&str, u16); 8] = [
+const BTN_LABELS: [(&str, u16); 9] = [
     ("Hide", ID_HIDE),
     ("Unhide", ID_UNHIDE),
     ("Hide Process", ID_HIDE_PROC),
@@ -70,6 +70,7 @@ const BTN_LABELS: [(&str, u16); 8] = [
     ("Run as Admin", ID_RUNAS),
     ("Hide to Tray", ID_HIDE_TRAY),
     ("Rules", ID_RULES),
+    ("Settings...", ID_SETTINGS),
 ];
 const RULES_BTN_IDX: usize = 7;
 
@@ -144,10 +145,14 @@ pub struct App {
     /// Windows we hid that are still hidden, for the row tint. `managed` also
     /// keeps those that dropped the flag, so the watchdog can hide them again.
     session_hidden: HashSet<isize>,
+    /// Windows only an auto-unhide rule hid, never the user: the ones a rule may
+    /// unhide. Always a subset of `managed`.
+    rule_hidden: HashSet<isize>,
     attempted: Attempts,
     /// Last failure, shown in the status strip until the next user action.
     notice: Option<String>,
     rules_win: Option<Wnd>,
+    settings_win: Option<Wnd>,
     settings: Rc<RefCell<Settings>>,
     dpi: i32,
     dark: bool,
@@ -209,9 +214,11 @@ impl App {
             shown: Vec::new(),
             managed: Vec::new(),
             session_hidden: HashSet::new(),
+            rule_hidden: HashSet::new(),
             attempted: Attempts::default(),
             notice: None,
             rules_win: None,
+            settings_win: None,
             settings,
             dpi,
             dark,
@@ -227,13 +234,21 @@ impl App {
         app.chk_autorefresh.set_checked(autorefresh);
         app.chk_rules.set_checked(rules_on);
 
-        // Windows hidden by the copy that relaunched us (Run as Admin).
-        for hwnd in std::env::args_os().filter_map(|a| a.to_str()?.parse::<usize>().ok()) {
+        // Windows hidden by the copy that relaunched us (Run as Admin); an "r"
+        // marks those in `rule_hidden`.
+        for arg in std::env::args().skip(1) {
+            let by_rule = arg.strip_prefix('r');
+            let Ok(hwnd) = by_rule.unwrap_or(&arg).parse::<usize>() else {
+                continue;
+            };
             let hwnd = hwnd as HWND;
             if affinity::read_status(hwnd) == AffinityStatus::Excluded
                 && let Some(pid) = win_enum::target_pid(hwnd)
             {
                 app.track(pid, hwnd);
+                if by_rule.is_some() {
+                    app.rule_hidden.insert(hwnd as isize);
+                }
             }
         }
 
@@ -243,6 +258,7 @@ impl App {
         app.layout();
 
         app.register_hotkey();
+        app.update_status();
         if hide_self {
             win32_ui::set_self_affinity(main, true);
         }
@@ -253,9 +269,11 @@ impl App {
         app
     }
 
-    fn register_hotkey(&self) {
-        self.main
-            .register_hotkey(HOTKEY_TOGGLE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'H' as u32);
+    fn register_hotkey(&mut self) {
+        let hotkey = self.settings.borrow().hotkey;
+        if let Err(e) = settings_ui::try_hotkey(self.main, hotkey) {
+            self.notice = Some(e);
+        }
     }
 
     /// One timer serves both Auto-Refresh and the rules.
@@ -308,7 +326,7 @@ impl App {
         let theme = win32_ui::make_theme(self.dark);
         theme::apply_window(self.main.raw(), self.dark);
         self.main.set_class_bg(theme.bg);
-        self.list.apply_theme(theme);
+        self.list.apply_theme(theme, self.dark);
         self.search.wnd().set_cfd_theme(self.dark);
         self.main.invalidate();
         for w in self.children() {
@@ -533,6 +551,9 @@ impl App {
         // Closed windows read as Unknown, so this drops them too.
         self.session_hidden
             .retain(|&h| affinity::read_status(h as HWND) == AffinityStatus::Excluded);
+        let managed = &self.managed;
+        self.rule_hidden
+            .retain(|&h| managed.iter().any(|&(_, m)| m as isize == h));
     }
 
     fn update_status(&self) {
@@ -593,6 +614,7 @@ impl App {
                 Ok(()) => {
                     self.managed.retain(|&t| t != (pid, hwnd));
                     self.session_hidden.remove(&(hwnd as isize));
+                    self.rule_hidden.remove(&(hwnd as isize));
                 }
                 Err(e) => {
                     if e == WinError(ERROR_TIMEOUT) {
@@ -618,10 +640,17 @@ impl App {
         })
     }
 
-    fn apply_selected(&mut self, exclude: bool) {
-        let targets = self.selected_targets();
-        self.notice = self.set_all(&targets, exclude);
+    /// The user's own Hide or Unhide: from now on no rule unhides these windows.
+    fn set_by_user(&mut self, targets: &[(u32, HWND)], exclude: bool) {
+        for &(_, hwnd) in targets {
+            self.rule_hidden.remove(&(hwnd as isize));
+        }
+        self.notice = self.set_all(targets, exclude);
         self.refresh();
+    }
+
+    fn apply_selected(&mut self, exclude: bool) {
+        self.set_by_user(&self.selected_targets(), exclude);
     }
 
     fn hide_process(&mut self) {
@@ -636,8 +665,7 @@ impl App {
             .filter(|w| pids.contains(&w.display_pid))
             .map(|w| (w.target_pid, w.hwnd))
             .collect();
-        self.notice = self.set_all(&targets, true);
-        self.refresh();
+        self.set_by_user(&targets, true);
     }
 
     /// Only windows we hid: others (e.g. password managers) hide themselves.
@@ -658,8 +686,7 @@ impl App {
             return;
         };
         let exclude = affinity::read_status(fw.raw()) != AffinityStatus::Excluded;
-        self.notice = self.set_all(&[(pid, fw.raw())], exclude);
-        self.refresh();
+        self.set_by_user(&[(pid, fw.raw())], exclude);
     }
 
     fn watchdog_tick(&mut self) {
@@ -676,37 +703,59 @@ impl App {
         }
     }
 
-    /// Hide windows matching an enabled rule. Each window gets a few tries, so a
-    /// failure is retried but elevated targets aren't spammed.
+    /// Hide windows matching an enabled rule, and unhide those an auto-unhide rule
+    /// hid that match none anymore. Each window gets a few tries, so a failure is
+    /// retried but elevated targets aren't spammed.
     fn apply_rules(&mut self) {
         if !self.settings.borrow().auto_hide_rules_enabled {
             return;
         }
-        let to_hide: Vec<(u32, HWND)> = {
+        let (mut hide, mut unhide, mut auto) = (Vec::new(), Vec::new(), Vec::new());
+        {
             let mut s = self.settings.borrow_mut();
-            self.windows
-                .iter()
-                .filter(|w| w.status == AffinityStatus::Normal && self.attempted.due(w.hwnd))
-                .filter(|w| {
-                    s.rules.iter_mut().filter(|r| r.enabled).any(|rule| {
-                        let hay = match rule.target {
-                            RuleTarget::Window => &w.title,
-                            RuleTarget::Process => &w.name,
-                        };
-                        rule.regex().is_some_and(|re| re.is_match(hay))
-                    })
-                })
-                .map(|w| (w.target_pid, w.hwnd))
-                .collect()
-        };
-        if to_hide.is_empty() {
+            for w in &self.windows {
+                let target = (w.target_pid, w.hwnd);
+                let can_hide = w.status == AffinityStatus::Normal && self.attempted.due(w.hwnd);
+                let by_rule = self.rule_hidden.contains(&(w.hwnd as isize));
+                if !can_hide && !by_rule {
+                    continue;
+                }
+                match s.rule_match(&w.title, &w.name) {
+                    Some(auto_unhide) if can_hide => {
+                        hide.push(target);
+                        // One in `managed` was hidden by the user or another rule
+                        // and only dropped the flag: it stays theirs.
+                        if auto_unhide && !self.managed.contains(&target) {
+                            auto.push(w.hwnd as isize);
+                        }
+                    }
+                    None if by_rule => unhide.push(target),
+                    _ => {}
+                }
+            }
+        }
+        if hide.is_empty() && unhide.is_empty() {
             return;
         }
-        for &(_, hwnd) in &to_hide {
+        for &(_, hwnd) in &hide {
             self.attempted.count(hwnd);
         }
-        if let Some(n) = self.set_all(&to_hide, true) {
+        if let Some(n) = self.set_all(&hide, true) {
             self.notice = Some(n);
+        }
+        auto.retain(|h| self.session_hidden.contains(h)); // the ones that worked
+        self.rule_hidden.extend(auto);
+
+        if let Some(n) = self.set_all(&unhide, false) {
+            self.notice = Some(n);
+        }
+        for t in &unhide {
+            // One try: after a failure the window stays hidden, and the notice says so.
+            self.rule_hidden.remove(&(t.1 as isize));
+            if !self.managed.contains(t) {
+                // Not the user's doing, so hide it again when its title matches again.
+                self.attempted.0.remove(&(t.1 as isize));
+            }
         }
         // Reflect the new hidden states (without recursing into apply_rules).
         self.reload();
@@ -756,11 +805,14 @@ impl App {
             }
             ID_RUNAS => {
                 // The new copy takes over the hotkey and the windows we hid.
-                self.main.unregister_hotkey(HOTKEY_TOGGLE);
+                let _ = settings_ui::set_hotkey(self.main, None);
                 let hidden: Vec<String> = self
                     .managed
                     .iter()
-                    .map(|&(_, hwnd)| (hwnd as usize).to_string())
+                    .map(|&(_, hwnd)| {
+                        let by_rule = self.rule_hidden.contains(&(hwnd as isize));
+                        format!("{}{}", if by_rule { "r" } else { "" }, hwnd as usize)
+                    })
                     .collect();
                 if win32_ui::run_as_admin(&hidden.join(" ")) {
                     self.main.destroy();
@@ -777,10 +829,18 @@ impl App {
                         Some(rules_ui::open(self.main, self.settings.clone(), self.dark));
                 }
             }
+            ID_SETTINGS => {
+                if let Some(w) = self.settings_win.filter(|w| w.is_alive()) {
+                    w.focus();
+                } else {
+                    self.settings_win =
+                        Some(settings_ui::open(self.main, self.settings.clone(), self.dark));
+                }
+            }
             ID_HIDE_SELF => {
                 let on = self.chk_hide_self.is_checked();
                 win32_ui::set_self_affinity(self.main, on);
-                if let Some(w) = self.rules_win {
+                for w in [self.rules_win, self.settings_win].into_iter().flatten() {
                     win32_ui::set_self_affinity(w, on);
                 }
                 self.set_toggle(|s, v| s.hide_self = v, on);
@@ -828,13 +888,16 @@ impl Handler for App {
         win32_ui::make_theme(self.dark)
     }
 
-    fn row_bg(&self, row: usize) -> u32 {
+    fn row_colors(&self, row: usize) -> (u32, u32) {
         let theme = self.theme();
-        match self.shown.get(row).map(|r| r.tint) {
-            Some(Tint::Hidden) => theme.hidden_bg,
-            Some(Tint::Session) => theme.session_bg,
+        let s = self.settings.borrow();
+        let custom = if self.dark { s.dark_row_colors } else { s.light_row_colors };
+        let bg = match self.shown.get(row).map(|r| r.tint) {
+            Some(Tint::Hidden) => custom.hidden.map_or(theme.hidden_bg, |c| c.0),
+            Some(Tint::Session) => custom.session.map_or(theme.session_bg, |c| c.0),
             _ => theme.ctrl_bg,
-        }
+        };
+        (bg, theme::readable_text(bg, theme.text))
     }
 
     fn on_event(&mut self, ev: Event) {
@@ -863,7 +926,10 @@ impl Handler for App {
             }
             Event::DpiChanged(dpi) => self.set_dpi(dpi),
             Event::TaskbarCreated => self.tray.add(),
-            Event::Destroy => self.main.unregister_hotkey(HOTKEY_TOGGLE),
+            Event::Shortcut(_) => {}
+            Event::Destroy => {
+                let _ = settings_ui::set_hotkey(self.main, None);
+            }
         }
     }
 }
