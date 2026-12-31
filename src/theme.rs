@@ -24,6 +24,9 @@ pub struct Palette {
     pub btn_border: u32,
     pub sel_bg: u32,
     pub sel_text: u32,
+    /// Row tints: hidden before or outside this session / hidden by this session.
+    pub hidden_bg: u32,
+    pub session_bg: u32,
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -35,8 +38,10 @@ pub fn palette(dark: bool) -> Palette {
             btn_face: rgb(55, 55, 58),
             btn_pressed: rgb(80, 80, 84),
             btn_border: rgb(90, 90, 94),
-            sel_bg: rgb(38, 79, 120),
+            sel_bg: rgb(0, 95, 184),
             sel_text: rgb(255, 255, 255),
+            hidden_bg: rgb(48, 60, 86),
+            session_bg: rgb(28, 74, 64),
         }
     } else {
         Palette {
@@ -48,6 +53,8 @@ pub fn palette(dark: bool) -> Palette {
             btn_border: rgb(160, 160, 160),
             sel_bg: rgb(0, 120, 215),
             sel_text: rgb(255, 255, 255),
+            hidden_bg: rgb(204, 216, 242),
+            session_bg: rgb(190, 236, 216),
         }
     }
 }

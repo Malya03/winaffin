@@ -30,6 +30,8 @@ result is a single self-contained `.exe`.
 - **Automatic Light/Dark theme sync** — follows the Windows app theme live
   (`WM_SETTINGCHANGE` / `SetWindowTheme`).
 - **DPI-aware** — Per-Monitor-V2 awareness with a layout that scales to the window's DPI.
+- **Row highlighting** — hidden windows are tinted: green for those hidden by this winaffin
+  session, blue for those that were already hidden or hide themselves.
 - **Filter box** to quickly narrow the window list by title or process.
 
 ## Requirements & limitations
@@ -60,7 +62,7 @@ A static-CRT MSVC build is configured in `.cargo/config.toml`
 ### Cross-compiling from Linux
 
 Using [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin) for the MSVC target
-(matches the native static-CRT build):
+(matches the native static-CRT build). `llvm-rc` (part of LLVM) must be on `PATH` to embed the icon:
 
 ```bash
 cargo xwin build --release --target x86_64-pc-windows-msvc
@@ -71,6 +73,11 @@ A GNU target also works for quick checks:
 ```bash
 cargo build --release --target x86_64-pc-windows-gnu
 ```
+
+### Icon
+
+`assets/winaffin.ico` is built from `assets/winaffin.aseprite`. After editing the drawing, run
+`assets/make-icon.sh` (needs Aseprite and ImageMagick).
 
 ### Tests
 

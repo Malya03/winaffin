@@ -219,7 +219,7 @@ pub fn kernel32_loadlibraryw_rva(arch: TargetArch) -> Option<u32> {
     *cell.get_or_init(|| export_rva(arch, "kernel32.dll", "LoadLibraryW"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))] // needs the real loader
 mod tests {
     use super::*;
     use crate::ffi::{load_library, proc_by_name};

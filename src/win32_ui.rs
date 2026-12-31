@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
+use windows_sys::core::PCWSTR;
 use windows_sys::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -29,19 +30,21 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Controls::{
-    ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon, SetWindowTheme, I_IMAGENONE,
-    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
-    CDRF_SKIPDEFAULT,
+    ImageList_Create, ImageList_Destroy, ImageList_Draw, ImageList_GetIconSize,
+    ImageList_ReplaceIcon, SetWindowTheme, I_IMAGENONE, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT,
+    CDDS_PREPAINT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, ILD_TRANSPARENT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL,
     DRAWITEMSTRUCT, HDITEMW, HDI_TEXT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK, LVCF_SUBITEM,
     LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVIS_FOCUSED,
     LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETCOLUMNWIDTH, LVM_GETHEADER,
+    LVM_GETIMAGELIST, LVM_GETITEMRECT, LVM_GETITEMW, LVM_REDRAWITEMS,
     LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
     LVM_SETCOLUMNWIDTH, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_FOCUSED, LVNI_SELECTED,
     LVN_COLUMNCLICK, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVSIL_SMALL, NMCUSTOMDRAW, NMHDR,
     NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_STATIC,
 };
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, GetWindowSubclass, SetWindowSubclass, SHGetFileInfoW, Shell_NotifyIconW,
@@ -53,17 +56,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetAncestor, GetClassNameW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsIconic, IsWindow, KillTimer, LoadCursorW,
-    LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
+    LoadImageW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
     SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, BN_CLICKED, BN_DOUBLECLICKED,
     BS_OWNERDRAW, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT,
     GCLP_HBRBACKGROUND,
-    GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK, MF_STRING, MSG, MSGFLT_ALLOW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MB_ICONERROR, MB_OK, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXICON, SM_CXSMICON, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SYSTEM_METRICS_INDEX, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
-    WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
+    WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
     WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -88,6 +92,18 @@ const EC_RIGHTMARGIN: usize = 0x0002;
 
 thread_local! {
     static BRUSHES: RefCell<HashMap<u32, isize>> = RefCell::new(HashMap::new());
+    static ICONS: RefCell<HashMap<i32, isize>> = RefCell::new(HashMap::new());
+}
+
+/// Process-lifetime cached app icon (resource 1, see build.rs) in the `metric`
+/// size for `dpi`. Not LR_SHARED: that cache ignores the requested size.
+fn app_icon(dpi: i32, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    let size = unsafe { GetSystemMetricsForDpi(metric, dpi as u32) };
+    ICONS.with(|m| {
+        *m.borrow_mut().entry(size).or_insert_with(|| unsafe {
+            LoadImageW(module(), 1 as PCWSTR, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) as isize
+        }) as HICON
+    })
 }
 
 /// Process-lifetime cached solid brush for a color (bounded by palette size).
@@ -147,6 +163,8 @@ pub struct Theme {
     pub btn_border: u32,
     pub sel_bg: u32,
     pub sel_text: u32,
+    pub hidden_bg: u32,
+    pub session_bg: u32,
 }
 
 // --- events / handler ---
@@ -168,6 +186,10 @@ pub enum Event {
 pub trait Handler: 'static {
     fn on_event(&mut self, ev: Event);
     fn theme(&self) -> Theme;
+    /// Background of an unselected list row.
+    fn row_bg(&self, _row: usize) -> u32 {
+        self.theme().ctrl_bg
+    }
     fn quits_app_on_close(&self) -> bool {
         true
     }
@@ -186,6 +208,8 @@ pub fn make_theme(dark: bool) -> Theme {
         btn_border: p.btn_border,
         sel_bg: p.sel_bg,
         sel_text: p.sel_text,
+        hidden_bg: p.hidden_bg,
+        session_bg: p.session_bg,
     }
 }
 
@@ -240,6 +264,10 @@ impl Wnd {
     }
     pub fn set_font(self, font: &Font) {
         self.send(WM_SETFONT, font.0 as WPARAM, 1);
+    }
+    fn set_icons(self, dpi: i32) {
+        self.send(WM_SETICON, ICON_BIG as WPARAM, app_icon(dpi, SM_CXICON) as LPARAM);
+        self.send(WM_SETICON, ICON_SMALL as WPARAM, app_icon(dpi, SM_CXSMICON) as LPARAM);
     }
     pub fn set_timer(self, id: u32, ms: u32) {
         unsafe { SetTimer(self.0, id as usize, ms, None) };
@@ -649,6 +677,15 @@ impl ListView {
             self.0.send(LVM_SETITEMW, 0, &it as *const LVITEMW as LPARAM);
         });
     }
+    /// Repaint a whole row: set_cell only repaints the cell it changes.
+    pub fn redraw_row(self, row: usize) {
+        self.0.send(LVM_REDRAWITEMS, row, row as LPARAM);
+    }
+    fn item_rect(self, row: usize, part: u32) -> RECT {
+        let mut rc = RECT { left: part as i32, top: 0, right: 0, bottom: 0 };
+        self.0.send(LVM_GETITEMRECT, row, &mut rc as *mut RECT as LPARAM);
+        rc
+    }
     pub fn selected_indices(self) -> Vec<usize> {
         let mut out = Vec::new();
         let mut i: isize = -1;
@@ -761,7 +798,7 @@ fn tray_data(owner: HWND) -> NOTIFYICONDATAW {
     nid.uID = TRAY_UID;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    nid.hIcon = app_icon(dpi_for(Wnd(owner)), SM_CXSMICON);
     nid
 }
 
@@ -951,8 +988,10 @@ fn draw_owner_item(dis: &DRAWITEMSTRUCT, theme: Theme) {
 
 // --- list item + header custom draw ---
 
-fn list_item_customdraw(lp: LPARAM, theme: Theme) -> LRESULT {
+fn list_item_customdraw(lp: LPARAM, h: &impl Handler) -> LRESULT {
     let cd = unsafe { &mut *(lp as *mut NMLVCUSTOMDRAW) };
+    let theme = h.theme();
+    let row = cd.nmcd.dwItemSpec;
     match cd.nmcd.dwDrawStage {
         CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
         CDDS_ITEMPREPAINT => {
@@ -964,11 +1003,39 @@ fn list_item_customdraw(lp: LPARAM, theme: Theme) -> LRESULT {
                 cd.clrTextBk = theme.sel_bg as COLORREF;
             } else {
                 cd.clrText = theme.text as COLORREF;
-                cd.clrTextBk = theme.ctrl_bg as COLORREF;
+                cd.clrTextBk = h.row_bg(row) as COLORREF;
+                if cd.clrTextBk != theme.ctrl_bg {
+                    return CDRF_NOTIFYPOSTPAINT as LRESULT;
+                }
             }
             CDRF_DODEFAULT as LRESULT
         }
+        // Only tinted rows get here (see above).
+        CDDS_ITEMPOSTPAINT => {
+            tint_icon_cell(ListView(Wnd(cd.nmcd.hdr.hwndFrom)), cd.nmcd.hdc, row, h.row_bg(row));
+            CDRF_DODEFAULT as LRESULT
+        }
         _ => CDRF_DODEFAULT as LRESULT,
+    }
+}
+
+/// clrTextBk colors the text cells only: repaint the strip left of the first
+/// label, icon included, so the tint covers the whole row.
+fn tint_icon_cell(list: ListView, hdc: HDC, row: usize, bg: u32) {
+    let mut rc = list.item_rect(row, LVIR_BOUNDS);
+    rc.right = list.item_rect(row, LVIR_LABEL).left;
+    fill(hdc, &rc, bg);
+
+    let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+    it.mask = LVIF_IMAGE;
+    it.iItem = row as i32;
+    list.0.send(LVM_GETITEMW, 0, &mut it as *mut LVITEMW as LPARAM);
+    let images = list.0.send(LVM_GETIMAGELIST, LVSIL_SMALL as WPARAM, 0) as HIMAGELIST;
+    let (mut cx, mut cy) = (0, 0);
+    if it.iImage >= 0 && unsafe { ImageList_GetIconSize(images, &mut cx, &mut cy) } != 0 {
+        let x = list.item_rect(row, LVIR_ICON).left;
+        let y = rc.top + (rc.bottom - rc.top - cy) / 2;
+        unsafe { ImageList_Draw(images, it.iImage, hdc, x, y, ILD_TRANSPARENT) };
     }
 }
 
@@ -1083,7 +1150,7 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             if get_class(nm.hwndFrom) == "SysListView32" {
                 if nm.code == NM_CUSTOMDRAW {
                     if let Some(h) = handler_ref::<H>(hwnd) {
-                        return list_item_customdraw(lp, h.theme());
+                        return list_item_customdraw(lp, h);
                     }
                 }
                 if nm.code == LVN_COLUMNCLICK {
@@ -1175,8 +1242,10 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_DPICHANGED => {
+            let dpi = (wp & 0xFFFF) as i32;
+            Wnd(hwnd).set_icons(dpi);
             if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::DpiChanged((wp & 0xFFFF) as i32));
+                h.on_event(Event::DpiChanged(dpi));
             }
             let rc = unsafe { &*(lp as *const RECT) };
             Wnd(hwnd).move_to(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
@@ -1222,6 +1291,7 @@ pub struct WindowCfg<'a> {
 
 fn register_class<H: Handler>(name: &str) {
     let cls = wide(name);
+    let dpi = unsafe { GetDpiForSystem() } as i32;
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: 0,
@@ -1229,12 +1299,12 @@ fn register_class<H: Handler>(name: &str) {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: module(),
-        hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hIcon: app_icon(dpi, SM_CXICON),
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         hbrBackground: null_mut(),
         lpszMenuName: null(),
         lpszClassName: cls.as_ptr(),
-        hIconSm: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hIconSm: app_icon(dpi, SM_CXSMICON),
     };
     unsafe { RegisterClassExW(&wc) };
 }
@@ -1271,6 +1341,7 @@ pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> Wnd {
     };
     // The monitor, and so the DPI, is only known once the window exists.
     let dpi = dpi_for(Wnd(hwnd));
+    Wnd(hwnd).set_icons(dpi);
     unsafe {
         SetWindowPos(
             hwnd,

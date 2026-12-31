@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_TIMEOUT, HWND};
@@ -77,11 +77,30 @@ fn scale(dpi: i32, v: i32) -> i32 {
     v * dpi / 96
 }
 
+/// Row highlight: tells windows we hid from those hidden before or by others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tint {
+    None,
+    Hidden,
+    Session,
+}
+
+impl Tint {
+    fn of(status: AffinityStatus, by_session: bool) -> Tint {
+        match (status, by_session) {
+            (AffinityStatus::Excluded, true) => Tint::Session,
+            (AffinityStatus::Excluded, false) => Tint::Hidden,
+            _ => Tint::None,
+        }
+    }
+}
+
 /// One displayed list row, kept so a refresh only touches what changed.
 #[derive(PartialEq)]
 struct Row {
     hwnd: HWND,
     icon: i32,
+    tint: Tint,
     cells: [String; NCOLS as usize],
 }
 
@@ -122,6 +141,9 @@ pub struct App {
     filtered: Vec<usize>,
     shown: Vec<Row>,
     managed: Vec<(u32, HWND)>,
+    /// Windows we hid that are still hidden, for the row tint. `managed` also
+    /// keeps those that dropped the flag, so the watchdog can hide them again.
+    session_hidden: HashSet<isize>,
     attempted: Attempts,
     /// Last failure, shown in the status strip until the next user action.
     notice: Option<String>,
@@ -186,6 +208,7 @@ impl App {
             filtered: Vec::new(),
             shown: Vec::new(),
             managed: Vec::new(),
+            session_hidden: HashSet::new(),
             attempted: Attempts::default(),
             notice: None,
             rules_win: None,
@@ -417,6 +440,7 @@ impl App {
     fn fill_and_restore(&mut self, sel: &[HWND], foc: Option<HWND>) {
         self.compute_filtered();
         let (windows, icons, imagelist) = (&self.windows, &mut self.icon_cache, &self.imagelist);
+        let session = &self.session_hidden;
         let rows: Vec<Row> = self
             .filtered
             .iter()
@@ -433,6 +457,7 @@ impl App {
                 Row {
                     hwnd: w.hwnd,
                     icon,
+                    tint: Tint::of(w.status, session.contains(&(w.hwnd as isize))),
                     cells: [
                         w.title.clone(),
                         w.name.clone(),
@@ -470,7 +495,12 @@ impl App {
                         .set_selection(r, sel.contains(&row.hwnd), foc == Some(row.hwnd));
                 }
             }
-            self.shown = rows;
+            let old = std::mem::replace(&mut self.shown, rows);
+            for (r, row) in self.shown.iter().enumerate() {
+                if old.get(r).is_none_or(|o| o.tint != row.tint) {
+                    self.list.redraw_row(r);
+                }
+            }
             self.fit_columns(); // re-fit now the scrollbar state is known
         }
         self.update_status();
@@ -500,6 +530,9 @@ impl App {
         self.managed
             .retain(|&(pid, hwnd)| win_enum::target_pid(hwnd) == Some(pid));
         self.attempted.0.retain(|&h, _| Wnd(h as HWND).is_alive());
+        // Closed windows read as Unknown, so this drops them too.
+        self.session_hidden
+            .retain(|&h| affinity::read_status(h as HWND) == AffinityStatus::Excluded);
     }
 
     fn update_status(&self) {
@@ -535,6 +568,7 @@ impl App {
     }
 
     fn track(&mut self, pid: u32, hwnd: HWND) {
+        self.session_hidden.insert(hwnd as isize);
         if !self.managed.iter().any(|&(p, h)| p == pid && h == hwnd) {
             self.managed.push((pid, hwnd));
         }
@@ -556,7 +590,10 @@ impl App {
             }
             match affinity::set_affinity(pid, hwnd, exclude) {
                 Ok(()) if exclude => self.track(pid, hwnd),
-                Ok(()) => self.managed.retain(|&t| t != (pid, hwnd)),
+                Ok(()) => {
+                    self.managed.retain(|&t| t != (pid, hwnd));
+                    self.session_hidden.remove(&(hwnd as isize));
+                }
                 Err(e) => {
                     if e == WinError(ERROR_TIMEOUT) {
                         // The call stays queued in the target: repeating it would
@@ -791,6 +828,15 @@ impl Handler for App {
         win32_ui::make_theme(self.dark)
     }
 
+    fn row_bg(&self, row: usize) -> u32 {
+        let theme = self.theme();
+        match self.shown.get(row).map(|r| r.tint) {
+            Some(Tint::Hidden) => theme.hidden_bg,
+            Some(Tint::Session) => theme.session_bg,
+            _ => theme.ctrl_bg,
+        }
+    }
+
     fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Resize => self.layout(),
@@ -853,6 +899,15 @@ pub fn run() -> crate::ffi::WinResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_hidden_rows_are_tinted() {
+        assert_eq!(Tint::of(AffinityStatus::Excluded, true), Tint::Session);
+        assert_eq!(Tint::of(AffinityStatus::Excluded, false), Tint::Hidden);
+        // A window we hid that dropped the flag is visible again.
+        assert_eq!(Tint::of(AffinityStatus::Normal, true), Tint::None);
+        assert_eq!(Tint::of(AffinityStatus::Unknown, true), Tint::None);
+    }
 
     // Rules used to re-hide a window right after the user unhid it.
     #[test]
