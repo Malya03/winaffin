@@ -19,7 +19,7 @@ use crate::settings_ui;
 use crate::theme;
 use crate::win32_ui::{
     self, Button, CheckBox, Edit, Event, Font, Handler, ImageList, ListView, SortOrder,
-    StatusStrip, Theme, Wnd, WindowCfg,
+    StatusStrip, Theme, Wnd, WindowCfg, CHECK_H, CTRL_H, FONT_PT, GAP, MARGIN,
 };
 use crate::win_enum::{self, WindowInfo};
 
@@ -162,11 +162,10 @@ pub struct App {
 impl App {
     fn new(main: Wnd, settings: Rc<RefCell<Settings>>) -> App {
         let dpi = win32_ui::dpi_for(main);
-        let font = Font::new(dpi, "Segoe UI", 14);
+        let font = Font::new(dpi, "Segoe UI", FONT_PT);
 
         let search = Edit::create(main, ID_SEARCH);
-        let list = ListView::create(main, ID_LIST);
-        let status = StatusStrip::create(main, ID_STATUS);
+        // Created in Tab order.
         let buttons: Vec<Button> = BTN_LABELS
             .iter()
             .map(|&(txt, id)| Button::create(main, id, txt))
@@ -175,6 +174,8 @@ impl App {
         let chk_watchdog = CheckBox::create(main, ID_WATCHDOG, "Watchdog");
         let chk_autorefresh = CheckBox::create(main, ID_AUTOREFRESH, "Auto-Refresh");
         let chk_rules = CheckBox::create(main, ID_RULES_TOGGLE, "Auto-Hide Rules");
+        let list = ListView::create(main, ID_LIST);
+        let status = StatusStrip::create(main, ID_STATUS);
 
         for (i, &(name, w)) in COLS.iter().enumerate() {
             list.insert_column(i as i32, name, scale(dpi, w));
@@ -290,7 +291,7 @@ impl App {
 
     fn set_dpi(&mut self, dpi: i32) {
         self.dpi = dpi;
-        let font = Font::new(dpi, "Segoe UI", 14);
+        let font = Font::new(dpi, "Segoe UI", FONT_PT);
         for w in self.children() {
             w.set_font(&font);
         }
@@ -323,45 +324,28 @@ impl App {
     }
 
     fn apply_theme(&self) {
-        let theme = win32_ui::make_theme(self.dark);
-        theme::apply_window(self.main.raw(), self.dark);
-        self.main.set_class_bg(theme.bg);
-        self.list.apply_theme(theme, self.dark);
-        self.search.wnd().set_cfd_theme(self.dark);
-        self.main.invalidate();
-        for w in self.children() {
-            w.invalidate();
-        }
+        self.main.apply_theme(self.dark);
+        self.list.apply_theme(self.theme());
     }
 
     fn layout(&self) {
         let (w, h) = self.main.client_size();
-        let m = scale(self.dpi, 8);
-        let gap = scale(self.dpi, 6);
-        let bh = scale(self.dpi, 26);
-        let ch = scale(self.dpi, 22);
-        let sh = scale(self.dpi, 24);
+        let px = |v| scale(self.dpi, v);
+        let (m, gap, row_h, check_h, status_h) =
+            (px(MARGIN), px(GAP), px(CTRL_H), px(CHECK_H), px(CTRL_H));
 
-        // Search edit: WS_EX_CLIENTEDGE themed border, full row height.
-        let row_h = scale(self.dpi, 24);
         let mut y = m;
         self.search.wnd().move_to(m, y, w - 2 * m, row_h);
-        y += row_h + m;
+        y += row_h + gap;
 
-        // Buttons sized to their (possibly dynamic) label width.
-        let btn_pad = scale(self.dpi, 24);
-        let min_bw = scale(self.dpi, 60);
         let mut x = m;
         for b in &self.buttons {
-            let bw = (win32_ui::text_width(&self.font, &b.wnd().text()) + btn_pad).max(min_bw);
-            b.wnd().move_to(x, y, bw, bh);
+            let bw = b.width(&self.font, self.dpi);
+            b.wnd().move_to(x, y, bw, row_h);
             x += bw + gap;
         }
-        y += bh + m;
+        y += row_h + gap;
 
-        // Checkboxes sized to the square + label so nothing clips.
-        let chk_lead = scale(self.dpi, 26); // left padding + square + gap
-        let chk_pad = scale(self.dpi, 10);
         let mut x = m;
         for c in [
             self.chk_hide_self,
@@ -369,15 +353,14 @@ impl App {
             self.chk_autorefresh,
             self.chk_rules,
         ] {
-            let cw = chk_lead + win32_ui::text_width(&self.font, &c.wnd().text()) + chk_pad;
-            c.wnd().move_to(x, y, cw, ch);
-            x += cw + gap;
+            let cw = c.width(&self.font, self.dpi);
+            c.wnd().move_to(x, y, cw, check_h);
+            x += cw + m;
         }
-        y += ch + m;
+        y += check_h + gap;
 
-        let list_w = w - 2 * m;
-        self.list.wnd().move_to(m, y, list_w, h - y - sh - m);
-        self.status.wnd().move_to(0, h - sh, w, sh);
+        self.list.wnd().move_to(m, y, w - 2 * m, h - y - status_h - gap);
+        self.status.wnd().move_to(0, h - status_h, w, status_h);
         self.fit_columns();
     }
 

@@ -10,8 +10,8 @@ use crate::ffi::WinResult;
 use crate::settings::{Color, Hotkey, Settings};
 use crate::theme;
 use crate::win32_ui::{
-    self, Button, Edit, Event, Font, Handler, HotkeyBox, Label, StatusStrip, Swatch, Theme, Wnd,
-    WindowCfg,
+    self, Button, Edit, Event, Font, Handler, HotkeyBox, Label, Swatch, Theme, Wnd, WindowCfg,
+    CTRL_H, FONT_PT, GAP, MARGIN,
 };
 
 // Enter and Esc arrive as IDOK (1) and IDCANCEL (2).
@@ -91,7 +91,7 @@ struct SettingsDialog {
     light_label: Label,
     rows: [ColorRow; 4],
     colors_default: Button,
-    info: StatusStrip,
+    info: Label,
     save_btn: Button,
     apply_btn: Button,
     cancel_btn: Button,
@@ -152,14 +152,14 @@ impl SettingsDialog {
             light_label,
             rows,
             colors_default: Button::create(win, ID_COLORS_DEFAULT, "Reset Defaults"),
-            info: StatusStrip::create(win, 0),
-            save_btn: Button::create(win, ID_SAVE, "Save"),
-            apply_btn: Button::create(win, ID_APPLY, "Apply"),
+            info: Label::create(win, HINT),
+            save_btn: Button::create_default(win, ID_SAVE, "Save"),
             cancel_btn: Button::create(win, ID_CANCEL, "Cancel"),
+            apply_btn: Button::create(win, ID_APPLY, "Apply"),
             settings,
             hotkey,
             capturing: false,
-            font: Font::new(dpi, "Segoe UI", 14),
+            font: Font::new(dpi, "Segoe UI", FONT_PT),
             dpi,
             dark,
         };
@@ -167,7 +167,6 @@ impl SettingsDialog {
             w.set_font(&dlg.font);
         }
         dlg.show_hotkey();
-        dlg.info.set_text(HINT);
         dlg.apply_theme();
         dlg.layout();
         dlg
@@ -194,17 +193,12 @@ impl SettingsDialog {
     }
 
     fn apply_theme(&self) {
-        theme::apply_window(self.win.raw(), self.dark);
-        self.win.set_class_bg(self.theme().bg);
-        for r in &self.rows {
-            r.edit.wnd().set_cfd_theme(self.dark);
-        }
-        self.win.redraw_all();
+        self.win.apply_theme(self.dark);
     }
 
     fn set_dpi(&mut self, dpi: i32) {
         self.dpi = dpi;
-        let font = Font::new(dpi, "Segoe UI", 14);
+        let font = Font::new(dpi, "Segoe UI", FONT_PT);
         for w in self.children() {
             w.set_font(&font);
         }
@@ -215,9 +209,10 @@ impl SettingsDialog {
     fn layout(&self) {
         let (w, h) = self.win.client_size();
         let px = |v| scale(self.dpi, v);
-        let (m, gap, row_h) = (px(12), px(6), px(26));
-        let button_w = |b: Button| win32_ui::text_width(&self.font, &b.wnd().text()) + px(24);
-        let label_w = px(190);
+        let (m, gap, row_h) = (px(MARGIN), px(GAP), px(CTRL_H));
+        let button_w = |b: Button| b.width(&self.font, self.dpi);
+        let label_w =
+            win32_ui::text_width(&self.font, &self.hotkey_label.wnd().text()) + px(MARGIN);
 
         let mut y = m;
         self.hotkey_label.wnd().move_to(m, y, label_w, row_h);
@@ -231,7 +226,7 @@ impl SettingsDialog {
         y += row_h + m;
 
         let pick_w = button_w(self.rows[0].pick);
-        let edit_w = px(80);
+        let edit_w = px(70);
         for (i, r) in self.rows.iter().enumerate() {
             if i % 2 == 0 {
                 let heading = if ROWS[i].0 { self.dark_label } else { self.light_label };
@@ -252,17 +247,17 @@ impl SettingsDialog {
             .move_to(m + label_w, y, button_w(self.colors_default), row_h);
 
         let by = h - m - row_h;
-        let info_h = px(24);
-        self.info.wnd().move_to(0, by - gap - info_h, w, info_h);
-        let bw = px(90);
-        self.save_btn.wnd().move_to(m, by, bw, row_h);
-        self.apply_btn.wnd().move_to(m + bw + gap, by, bw, row_h);
-        self.cancel_btn.wnd().move_to(w - m - bw, by, bw, row_h);
+        self.info.wnd().move_to(m, by - gap - row_h, w - 2 * m, row_h);
+        let mut x = w - m;
+        for b in [self.apply_btn, self.cancel_btn, self.save_btn] {
+            x -= button_w(b);
+            b.wnd().move_to(x, by, button_w(b), row_h);
+            x -= gap;
+        }
     }
 
     fn show_hotkey(&self) {
         self.hotkey_box.wnd().set_text(&hotkey_text(self.hotkey));
-        self.hotkey_box.wnd().invalidate();
     }
 
     /// Put the saved hotkey back after a capture.
@@ -392,8 +387,8 @@ pub fn open(main: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> Wnd {
     let cfg = WindowCfg {
         class_name: "WinAffinSettingsWindow",
         title: "Settings",
-        width: 580,
-        height: 420,
+        width: 540,
+        height: 380,
         owner: Some(main),
     };
     win32_ui::spawn(cfg, move |win| SettingsDialog::new(win, main, settings, dark))

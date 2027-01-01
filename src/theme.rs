@@ -20,7 +20,6 @@ pub struct Palette {
     pub text: u32,
     pub ctrl_bg: u32,
     pub btn_face: u32,
-    pub btn_pressed: u32,
     pub btn_border: u32,
     pub sel_bg: u32,
     pub sel_text: u32,
@@ -36,7 +35,6 @@ pub fn palette(dark: bool) -> Palette {
             text: rgb(240, 240, 240),
             ctrl_bg: rgb(45, 45, 48),
             btn_face: rgb(55, 55, 58),
-            btn_pressed: rgb(80, 80, 84),
             btn_border: rgb(90, 90, 94),
             sel_bg: rgb(0, 95, 184),
             sel_text: rgb(255, 255, 255),
@@ -49,7 +47,6 @@ pub fn palette(dark: bool) -> Palette {
             text: rgb(0, 0, 0),
             ctrl_bg: rgb(255, 255, 255),
             btn_face: rgb(225, 225, 225),
-            btn_pressed: rgb(200, 200, 200),
             btn_border: rgb(160, 160, 160),
             sel_bg: rgb(0, 120, 215),
             sel_text: rgb(255, 255, 255),
@@ -142,13 +139,18 @@ pub fn apply_window(hwnd: HWND, dark: bool) {
 }
 
 /// Explorer's visual style, which includes the flat Windows 10/11 scrollbar.
-/// Dark mode has to be allowed first: SetWindowTheme makes the control reload
-/// its theme (WM_THEMECHANGED) right away.
 pub fn set_explorer_theme(hwnd: HWND, dark: bool) {
+    set_theme(hwnd, dark, "Explorer", "DarkMode_Explorer");
+}
+
+/// Switch a control to the `light_name` or `dark_name` visual style. Dark mode has to
+/// be allowed first: SetWindowTheme makes the control reload its theme
+/// (WM_THEMECHANGED) right away.
+pub fn set_theme(hwnd: HWND, dark: bool, light_name: &str, dark_name: &str) {
     if let Some(ux) = load_library("uxtheme.dll") {
         allow_dark_for_window(ux, hwnd, dark);
     }
-    let theme = wide(if dark { "DarkMode_Explorer" } else { "Explorer" });
+    let theme = wide(if dark { dark_name } else { light_name });
     unsafe { SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null()) };
 }
 

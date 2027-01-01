@@ -9,8 +9,8 @@ use regex::Regex;
 use crate::settings::{AutoHideRule, RuleTarget, Settings};
 use crate::theme;
 use crate::win32_ui::{
-    self, Button, CheckBox, ComboBox, Edit, Event, Font, Handler, ListView, StatusStrip, Theme, Wnd,
-    WindowCfg,
+    self, Button, CheckBox, ComboBox, Edit, Event, Font, Handler, Label, ListView, Theme, Wnd,
+    WindowCfg, CHECK_H, CTRL_H, FONT_PT, GAP, MARGIN,
 };
 
 const ID_COMBO: u16 = 200;
@@ -18,7 +18,7 @@ const ID_PATTERN: u16 = 201;
 const ID_ADD: u16 = 202;
 const ID_TOGGLE: u16 = 203;
 const ID_REMOVE: u16 = 204;
-const ID_CLOSE: u16 = 205;
+const ID_CLOSE: u16 = 2; // IDCANCEL, which Esc sends
 const ID_LIST: u16 = 206;
 const ID_AUTO_UNHIDE: u16 = 207;
 const ID_TOGGLE_AUTO: u16 = 208;
@@ -40,7 +40,7 @@ struct RulesDialog {
     remove_btn: Button,
     close_btn: Button,
     list: ListView,
-    info: StatusStrip,
+    info: Label,
     settings: Rc<RefCell<Settings>>,
     font: Font,
     dpi: i32,
@@ -50,25 +50,26 @@ struct RulesDialog {
 impl RulesDialog {
     fn new(win: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> RulesDialog {
         let dpi = win32_ui::dpi_for(win);
-        let font = Font::new(dpi, "Segoe UI", 14);
+        let font = Font::new(dpi, "Segoe UI", FONT_PT);
+        // Created in Tab order.
         let combo = ComboBox::create(win, ID_COMBO);
         combo.add_item("Window");
         combo.add_item("Process");
         combo.select(0);
         let pattern = Edit::create(win, ID_PATTERN);
-        let add_btn = Button::create(win, ID_ADD, "Add");
+        let add_btn = Button::create_default(win, ID_ADD, "Add");
         let chk_auto =
             CheckBox::create(win, ID_AUTO_UNHIDE, "Auto-unhide when title stops matching");
+        let list = ListView::create(win, ID_LIST);
         let toggle_btn = Button::create(win, ID_TOGGLE, "Toggle");
         let auto_btn = Button::create(win, ID_TOGGLE_AUTO, "Toggle Auto-Unhide");
         let remove_btn = Button::create(win, ID_REMOVE, "Remove");
         let close_btn = Button::create(win, ID_CLOSE, "Close");
-        let list = ListView::create(win, ID_LIST);
         list.insert_column(0, "Enabled", scale(dpi, 86));
         list.insert_column(1, "Target", scale(dpi, 90));
         list.insert_column(2, "Auto-unhide", scale(dpi, 110));
         list.insert_column(3, "Pattern", scale(dpi, 300));
-        let info = StatusStrip::create(win, 0);
+        let info = Label::create(win, "Enter a regex, pick a target, then Add.");
 
         if settings.borrow().hide_self {
             win32_ui::set_self_affinity(win, true);
@@ -97,13 +98,12 @@ impl RulesDialog {
         dlg.apply_theme();
         dlg.populate();
         dlg.layout();
-        dlg.info.set_text("Enter a regex, pick a target, then Add.");
         dlg
     }
 
     fn set_dpi(&mut self, dpi: i32) {
         self.dpi = dpi;
-        let font = Font::new(dpi, "Segoe UI", 14);
+        let font = Font::new(dpi, "Segoe UI", FONT_PT);
         for w in self.children() {
             w.set_font(&font);
         }
@@ -128,61 +128,41 @@ impl RulesDialog {
     }
 
     fn apply_theme(&self) {
-        let theme = win32_ui::make_theme(self.dark);
-        theme::apply_window(self.win.raw(), self.dark);
-        self.win.set_class_bg(theme.bg);
-        self.list.apply_theme(theme, self.dark);
-        self.combo.apply_theme(self.dark);
-        self.pattern.wnd().set_cfd_theme(self.dark);
-        self.win.invalidate();
-        for w in self.children() {
-            w.invalidate();
-        }
+        self.win.apply_theme(self.dark);
+        self.list.apply_theme(self.theme());
     }
 
     fn layout(&self) {
         let (w, h) = self.win.client_size();
-        let m = scale(self.dpi, 8);
-        let gap = scale(self.dpi, 6);
-        let combo_w = scale(self.dpi, 110);
-        let add_w = scale(self.dpi, 70);
+        let px = |v| scale(self.dpi, v);
+        let (m, gap, row_h, check_h) = (px(MARGIN), px(GAP), px(CTRL_H), px(CHECK_H));
+        let button_w = |b: Button| b.width(&self.font, self.dpi);
 
-        let row_y = m;
-        self.combo.wnd().move_to(m, row_y, combo_w, scale(self.dpi, 200));
-        // ComboBox, Pattern edit and Add button share one top edge and height
-        // (the ComboBox's auto-sized field height); the edit's WS_EX_CLIENTEDGE
-        // themed border then lines up with the ComboBox border.
-        let row_h = self
-            .combo
-            .wnd()
-            .window_height()
-            .clamp(scale(self.dpi, 20), scale(self.dpi, 32));
+        let combo_w = px(100);
+        self.combo.wnd().move_to(m, m, combo_w, px(200)); // height of the drop-down
+        self.combo.set_height(row_h);
         let pat_x = m + combo_w + gap;
-        let pat_w = w - pat_x - add_w - 2 * gap - m;
-        self.pattern.wnd().move_to(pat_x, row_y, pat_w, row_h);
-        self.add_btn.wnd().move_to(w - m - add_w, row_y, add_w, row_h);
-        let mut y = row_y + row_h + gap;
+        let add_x = w - m - button_w(self.add_btn);
+        self.pattern.wnd().move_to(pat_x, m, add_x - gap - pat_x, row_h);
+        self.add_btn.wnd().move_to(add_x, m, button_w(self.add_btn), row_h);
+        let mut y = m + row_h + gap;
 
-        self.chk_auto.wnd().move_to(m, y, w - 2 * m, scale(self.dpi, 22));
-        y += scale(self.dpi, 22) + gap;
+        self.chk_auto.wnd().move_to(m, y, self.chk_auto.width(&self.font, self.dpi), check_h);
+        y += check_h + gap;
+        self.info.wnd().move_to(m, y, w - 2 * m, check_h);
+        y += check_h + gap;
 
-        let info_h = scale(self.dpi, 20);
-        self.info.wnd().move_to(0, y, w, info_h);
-        y += info_h + m;
-
-        let btn_h = scale(self.dpi, 26);
-        let list_bottom = h - m - btn_h - m;
-        self.list.wnd().move_to(m, y, w - 2 * m, list_bottom - y);
+        let by = h - m - row_h;
+        self.list.wnd().move_to(m, y, w - 2 * m, by - m - y);
         self.fit_pattern();
 
-        let bw = scale(self.dpi, 90);
-        let by = h - m - btn_h;
-        self.toggle_btn.wnd().move_to(m, by, bw, btn_h);
-        let auto_x = m + bw + gap;
-        let auto_w = win32_ui::text_width(&self.font, &self.auto_btn.wnd().text()) + scale(self.dpi, 24);
-        self.auto_btn.wnd().move_to(auto_x, by, auto_w, btn_h);
-        self.remove_btn.wnd().move_to(auto_x + auto_w + gap, by, bw, btn_h);
-        self.close_btn.wnd().move_to(w - m - bw, by, bw, btn_h);
+        let mut x = m;
+        for b in [self.toggle_btn, self.auto_btn, self.remove_btn] {
+            b.wnd().move_to(x, by, button_w(b), row_h);
+            x += button_w(b) + gap;
+        }
+        let close_w = button_w(self.close_btn);
+        self.close_btn.wnd().move_to(w - m - close_w, by, close_w, row_h);
     }
 
     /// Fit the Pattern column to the list's own client width (excludes the
@@ -269,7 +249,7 @@ impl RulesDialog {
             return;
         }
         if let Err(e) = Regex::new(&pat) {
-            self.info.set_text(&format!("Invalid regex: {e}"));
+            self.info.set_text(&format!("Invalid regex: {e}").replace('\n', " "));
             return;
         }
         self.settings

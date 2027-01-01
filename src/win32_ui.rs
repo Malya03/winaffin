@@ -1,8 +1,9 @@
 //! Safe, themed Win32 widget toolkit for winaffin.
 //!
 //! This is the ONLY UI module allowed to use `unsafe`. It owns the window
-//! class, the single generic `wnd_proc` bridge, every control, all owner-draw
-//! painting, the list-header subclass, the tray icon and menus. Application
+//! class, the single generic `wnd_proc` bridge, every control, the custom
+//! painting where no native control fits (list rows and header, color swatches,
+//! status strip, dark checkbox labels), the tray icon and menus. Application
 //! logic (ui.rs, rules_ui.rs) talks to it purely through safe handles, the
 //! `Handler` trait and the `Event` enum, so those modules compile under
 //! `#![deny(unsafe_code)]`.
@@ -17,39 +18,42 @@ use windows_sys::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect,
-    FrameRect, GetDC,
-    GetStockObject, GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Polygon, RedrawWindow, ReleaseDC,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, RDW_ALLCHILDREN, RDW_INVALIDATE, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, NULL_PEN,
-    PS_SOLID,
+    CreateFontW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect, FrameRect,
+    GetDC, GetStockObject, GetTextExtentPoint32W, InvalidateRect, Polygon, RedrawWindow, ReleaseDC,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET, DT_CALCRECT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT,
+    NULL_PEN, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
 };
-use windows_sys::Win32::System::SystemServices::SS_OWNERDRAW;
+use windows_sys::Win32::System::SystemServices::{
+    SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Controls::{
-    ImageList_Create, ImageList_Destroy, ImageList_Draw, ImageList_GetIconSize,
-    ImageList_ReplaceIcon, SetWindowTheme, I_IMAGENONE, CDDS_ITEMPREPAINT,
-    CDDS_POSTPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
-    CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, ILD_TRANSPARENT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL,
-    COMBOBOXINFO, GetComboBoxInfo, HDM_GETITEMCOUNT, LVM_GETITEMCOUNT, LVM_GETITEMSTATE,
-    LVM_GETITEMTEXTW, LVM_GETSUBITEMRECT, ODS_DISABLED,
-    DRAWITEMSTRUCT, HDITEMW, HDI_TEXT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK, LVCF_SUBITEM,
-    LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVITEMW, LVIS_FOCUSED,
-    LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETCOLUMNWIDTH, LVM_GETHEADER,
-    LVM_GETIMAGELIST, LVM_GETITEMRECT, LVM_GETITEMW, LVN_ITEMCHANGED,
-    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
-    LVM_SETCOLUMNWIDTH, LVNI_FOCUSED, LVNI_SELECTED,
-    LVN_COLUMNCLICK, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVSIL_SMALL, NMCUSTOMDRAW, NMHDR,
-    NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_STATIC,
+    CloseThemeData, DrawThemeBackground, GetComboBoxInfo, GetThemePartSize, ImageList_Create,
+    ImageList_Destroy, ImageList_Draw, ImageList_GetIconSize, ImageList_ReplaceIcon,
+    SetWindowTheme, BP_CHECKBOX, BST_CHECKED, BST_HOT, CBS_CHECKEDNORMAL, CBS_UNCHECKEDNORMAL,
+    CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDRF_DODEFAULT,
+    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, COMBOBOXINFO, DRAWITEMSTRUCT,
+    HDITEMW, HDI_TEXT, HDM_GETITEMCOUNT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK,
+    ILD_TRANSPARENT, I_IMAGENONE, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE,
+    LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED,
+    LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETCOLUMNWIDTH, LVM_GETHEADER,
+    LVM_GETIMAGELIST, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETITEMTEXTW,
+    LVM_GETITEMW, LVM_GETNEXTITEM, LVM_GETSUBITEMRECT, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
+    LVM_SETITEMSTATE, LVM_SETITEMW, LVNI_FOCUSED, LVNI_SELECTED, LVN_COLUMNCLICK,
+    LVN_ITEMCHANGED, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, NMCUSTOMDRAW, NMHDR,
+    NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, TS_DRAW,
 };
-use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, OpenThemeDataForDpi,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, RegisterHotKey, SetFocus,
+    UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     VK_SNAPSHOT,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
@@ -61,13 +65,15 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetAncestor, GetClassNameW, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsIconic, IsWindow, KillTimer, LoadCursorW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetNextDlgTabItem, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW, IsIconic, IsWindow, KillTimer, LoadCursorW,
     LoadImageW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
     SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, BN_CLICKED, BN_DOUBLECLICKED,
-    BS_OWNERDRAW, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, BM_GETCHECK,
+    BM_GETSTATE, BM_SETCHECK, BN_CLICKED, BST_FOCUS, BST_PUSHED, BS_AUTOCHECKBOX,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
+    CB_GETCURSEL, CB_GETITEMHEIGHT, CB_SETCURSEL, CB_SETITEMHEIGHT, CBS_DROPDOWNLIST,
+    CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT,
     GCLP_HBRBACKGROUND,
     GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
     MB_ICONERROR, MB_OK, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXICON, SM_CXSMICON, SW_HIDE,
@@ -76,7 +82,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
     WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
     WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    CBN_SELCHANGE, DLGC_WANTALLKEYS, PostMessageW,
+    CBN_SELCHANGE, DC_HASDEFID, DLGC_WANTALLKEYS, DM_GETDEFID, GW_CHILD, GW_HWNDNEXT, PostMessageW,
+    UISF_HIDEFOCUS, UIS_INITIALIZE, WA_INACTIVE, WM_ACTIVATE, WM_CHANGEUISTATE, WM_QUERYUISTATE,
+    WM_SETFOCUS,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
     WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -92,15 +100,27 @@ const WM_SHORTCUT: u32 = WM_APP + 2;
 const TRAY_UID: u32 = 1;
 const SUBCLASS_ID: usize = 1;
 
-// Owner-draw control tags stored in each control's GWLP_USERDATA.
-const TAG_CHECKBOX: isize = 0b10;
-const TAG_CHECKED: isize = 0b01;
-const TAG_HOTKEY: isize = 0b100;
-const TAG_CAPTURING: isize = 0b1000;
-const TAG_LABEL: isize = 0b1_0000;
+// Extra bytes of our window class.
+const EXTRA_FOCUS: i32 = 0; // the control to focus when the window is activated
+const EXTRA_DEFAULT: i32 = 8; // id of the default button, 0 if none
+const EXTRA_BYTES: i32 = 16;
+
+// Tags stored in a control's GWLP_USERDATA.
+const TAG_CHECKBOX: isize = 0b001;
+const TAG_CAPTURING: isize = 0b010;
 /// The swatch's COLORREF sits above the tag bits.
-const TAG_SWATCH: isize = 0b10_0000;
+const TAG_SWATCH: isize = 0b100;
 const SWATCH_SHIFT: u32 = 8;
+
+// Standard Windows dialog metrics for Segoe UI 9pt, in 96-DPI pixels.
+pub const FONT_PT: i32 = 9;
+pub const MARGIN: i32 = 11;
+pub const GAP: i32 = 7;
+/// Height of a button, an edit and a closed ComboBox.
+pub const CTRL_H: i32 = 23;
+pub const CHECK_H: i32 = 17;
+const BUTTON_MIN_W: i32 = 75;
+const BUTTON_PAD: i32 = 24;
 
 // Edit control messages (not re-exported by windows-sys in a stable path).
 const EM_SETMARGINS: u32 = 0x00D3;
@@ -174,12 +194,12 @@ fn set_ud(hwnd: HWND, v: isize) {
 
 #[derive(Clone, Copy)]
 pub struct Theme {
+    pub dark: bool,
     pub bg: u32,
     pub ctrl_bg: u32,
     pub text: u32,
     pub border: u32,
     pub btn_face: u32,
-    pub btn_pressed: u32,
     pub btn_border: u32,
     pub sel_bg: u32,
     pub sel_text: u32,
@@ -222,12 +242,12 @@ pub trait Handler: 'static {
 pub fn make_theme(dark: bool) -> Theme {
     let p = crate::theme::palette(dark);
     Theme {
+        dark,
         bg: p.bg,
         ctrl_bg: p.ctrl_bg,
         text: p.text,
         border: p.btn_border,
         btn_face: p.btn_face,
-        btn_pressed: p.btn_pressed,
         btn_border: p.btn_border,
         sel_bg: p.sel_bg,
         sel_text: p.sel_text,
@@ -274,7 +294,9 @@ impl Wnd {
     }
     /// Repaint the window and all its controls.
     pub fn redraw_all(self) {
-        unsafe { RedrawWindow(self.0, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN) };
+        unsafe {
+            RedrawWindow(self.0, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN)
+        };
     }
     pub fn enable(self, on: bool) {
         unsafe { EnableWindow(self.0, on as _) };
@@ -319,28 +341,45 @@ impl Wnd {
         unsafe { GetClientRect(self.0, &mut rc) };
         (rc.right - rc.left, rc.bottom - rc.top)
     }
-    /// Outer (frame) height of the control. For an auto-sized ComboBox this is
-    /// the closed selection-field height, used as the shared top-row height.
-    pub fn window_height(self) -> i32 {
+    fn window_height(self) -> i32 {
         let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         unsafe { GetWindowRect(self.0, &mut rc) };
         rc.bottom - rc.top
     }
-    /// Apply the ComboBox/Edit dark styling (`DarkMode_CFD` / `CFD`).
-    pub fn set_cfd_theme(self, dark: bool) {
-        let t = if dark { "DarkMode_CFD" } else { "CFD" };
-        with_wide_str(t, |p| unsafe { SetWindowTheme(self.0, p, null()) });
+    /// Theme a top-level window and its native controls. Lists have more to set:
+    /// see ListView::apply_theme.
+    pub fn apply_theme(self, dark: bool) {
+        theme::apply_window(self.0, dark);
+        self.set_class_bg(theme::palette(dark).bg);
+        let mut child = unsafe { GetWindow(self.0, GW_CHILD) };
+        while !child.is_null() {
+            match get_class(child).as_str() {
+                "Button" => theme::set_explorer_theme(child, dark),
+                "Edit" => theme::set_theme(child, dark, "Explorer", "DarkMode_CFD"),
+                "ComboBox" => {
+                    theme::set_theme(child, dark, "CFD", "DarkMode_CFD");
+                    // The drop-down is a separate window with its own scrollbar.
+                    let mut info: COMBOBOXINFO = unsafe { std::mem::zeroed() };
+                    info.cbSize = std::mem::size_of::<COMBOBOXINFO>() as u32;
+                    if unsafe { GetComboBoxInfo(child, &mut info) } != 0 {
+                        theme::set_explorer_theme(info.hwndList, dark);
+                    }
+                }
+                _ => {}
+            }
+            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+        }
+        self.redraw_all();
     }
-    /// Strip visual styles so only our owner-draw paints (no stray dark-theme
-    /// button border around BS_OWNERDRAW controls).
-    pub fn disable_theme(self) {
+    /// Strip visual styles so only our own painting shows.
+    fn disable_theme(self) {
         with_wide_str("", |p| unsafe { SetWindowTheme(self.0, p, p) });
     }
     /// Point the window class background brush at `color`. This is what the
     /// system (and the DWM capture-exclusion surface used by Hide Self) fills
     /// with when it erases outside our WM_ERASEBKGND — without it the default
     /// COLOR_WINDOW (white) shows through as a patch.
-    pub fn set_class_bg(self, color: u32) {
+    fn set_class_bg(self, color: u32) {
         unsafe { SetClassLongPtrW(self.0, GCLP_HBRBACKGROUND, brush_for(color) as isize) };
     }
 }
@@ -369,7 +408,7 @@ impl Font {
         let w = wide(face);
         let h = unsafe {
             CreateFontW(
-                -(pt * dpi / 96),
+                -(pt * dpi / 72),
                 0,
                 0,
                 0,
@@ -491,22 +530,24 @@ control!(ListView);
 
 impl Button {
     pub fn create(parent: Wnd, id: u16, text: &str) -> Button {
-        let b = Button(create(
-            parent,
-            "Button",
-            text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
-            id,
-        ));
-        b.0.disable_theme();
-        b
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32;
+        Button(create(parent, "Button", text, style, id))
+    }
+    /// The button Enter presses; one per window.
+    pub fn create_default(parent: Wnd, id: u16, text: &str) -> Button {
+        unsafe { SetWindowLongPtrW(parent.0, EXTRA_DEFAULT, id as isize) };
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32;
+        Button(create(parent, "Button", text, style, id))
+    }
+    /// Width for the current label.
+    pub fn width(self, font: &Font, dpi: i32) -> i32 {
+        (text_width(font, &self.0.text()) + BUTTON_PAD * dpi / 96).max(BUTTON_MIN_W * dpi / 96)
     }
 }
 
 impl Edit {
     pub fn create(parent: Wnd, id: u16) -> Edit {
-        // WS_EX_CLIENTEDGE + the CFD visual style render a crisp 1px themed edit
-        // border matching the ComboBox in both dark and light mode.
+        // With visual styles WS_EX_CLIENTEDGE is the themed 1px edit border.
         Edit(create_ex(
             parent,
             WS_EX_CLIENTEDGE,
@@ -534,23 +575,20 @@ impl Edit {
 
 impl CheckBox {
     pub fn create(parent: Wnd, id: u16, text: &str) -> CheckBox {
-        let c = CheckBox(create(
-            parent,
-            "Button",
-            text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
-            id,
-        ));
-        c.0.disable_theme();
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32;
+        let c = CheckBox(create(parent, "Button", text, style, id));
         set_ud(c.0 .0, TAG_CHECKBOX);
         c
     }
     pub fn is_checked(self) -> bool {
-        ud(self.0 .0) & TAG_CHECKED != 0
+        self.0.send(BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT
     }
     pub fn set_checked(self, on: bool) {
-        set_ud(self.0 .0, TAG_CHECKBOX | if on { TAG_CHECKED } else { 0 });
-        self.0.invalidate();
+        self.0.send(BM_SETCHECK, on as WPARAM, 0);
+    }
+    /// Width of the box, its label and the focus rectangle.
+    pub fn width(self, font: &Font, dpi: i32) -> i32 {
+        text_width(font, &self.0.text()) + 24 * dpi / 96
     }
 }
 
@@ -574,22 +612,27 @@ impl ComboBox {
     pub fn select(self, i: usize) {
         self.0.send(CB_SETCURSEL, i, 0);
     }
-    /// Theme the field and its drop-down, a separate window with its own scrollbar.
-    pub fn apply_theme(self, dark: bool) {
-        self.0.set_cfd_theme(dark);
-        let mut info: COMBOBOXINFO = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<COMBOBOXINFO>() as u32;
-        if unsafe { GetComboBoxInfo(self.0 .0, &mut info) } != 0 {
-            theme::set_explorer_theme(info.hwndList, dark);
+    /// Set the height of the closed box, which otherwise follows from the font.
+    /// Moving the window only sizes the drop-down.
+    pub fn set_height(self, h: i32) {
+        const FIELD: WPARAM = usize::MAX; // -1: the field, not the list items
+        let mut item = self.0.send(CB_GETITEMHEIGHT, FIELD, 0) as i32;
+        // The second pass corrects for a frame that differs from the reported one.
+        for _ in 0..2 {
+            item += h - self.0.window_height();
+            self.0.send(CB_SETITEMHEIGHT, FIELD, item as LPARAM);
         }
     }
 }
 
+/// One line of text, vertically centered.
 impl Label {
     pub fn create(parent: Wnd, text: &str) -> Label {
-        let l = Label(create(parent, "Static", text, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW as u32, 0));
-        set_ud(l.0 .0, TAG_LABEL);
-        l
+        let style = WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX;
+        Label(create(parent, "Static", text, style, 0))
+    }
+    pub fn set_text(self, s: &str) {
+        self.0.set_text(s);
     }
 }
 
@@ -609,15 +652,13 @@ impl Swatch {
 impl HotkeyBox {
     pub fn create(parent: Wnd, id: u16) -> HotkeyBox {
         let b = HotkeyBox(Button::create(parent, id, "").wnd());
-        set_ud(b.0 .0, TAG_HOTKEY);
         unsafe { SetWindowSubclass(b.0 .0, Some(hotkey_subclass), SUBCLASS_ID, 0) };
         b
     }
     pub fn capture(self) {
-        set_ud(self.0 .0, TAG_HOTKEY | TAG_CAPTURING);
+        set_ud(self.0 .0, TAG_CAPTURING);
         self.0.set_text("Press shortcut...");
         unsafe { SetFocus(self.0 .0) };
-        self.0.invalidate();
     }
 }
 
@@ -631,7 +672,7 @@ extern "system" fn hotkey_subclass(
 ) -> LRESULT {
     // Posted, not sent: the focus can change while the parent handles an event.
     let finish = |vk: usize, mods: u32| {
-        set_ud(hwnd, TAG_HOTKEY);
+        set_ud(hwnd, 0);
         unsafe { PostMessageW(GetAncestor(hwnd, GA_ROOT), WM_SHORTCUT, vk, mods as LPARAM) };
     };
     if ud(hwnd) & TAG_CAPTURING != 0 {
@@ -855,9 +896,9 @@ impl ListView {
     /// draws faint column guidelines down the client, so rows are fully
     /// owner-drawn and the area below them is repainted (see list_customdraw).
     /// The header is owner-drawn too and carries no style.
-    pub fn apply_theme(self, theme: Theme, dark: bool) {
+    pub fn apply_theme(self, theme: Theme) {
         self.0.send(LVM_SETBKCOLOR, 0, theme.ctrl_bg as LPARAM);
-        theme::set_explorer_theme(self.0 .0, dark);
+        theme::set_explorer_theme(self.0 .0, theme.dark);
         let hdr = self.header();
         if !hdr.is_null() {
             Wnd(hdr).disable_theme();
@@ -983,6 +1024,17 @@ fn draw_text(hdc: HDC, text: &str, rc: &RECT, color: u32, flags: u32, font: HFON
     }
 }
 
+fn text_size(hdc: HDC, text: &str, font: HFONT) -> (i32, i32) {
+    let w = wide(text);
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        let old = SelectObject(hdc, font as _);
+        DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_CALCRECT | DT_SINGLELINE);
+        SelectObject(hdc, old);
+    }
+    (rc.right, rc.bottom)
+}
+
 fn control_font(hwnd: HWND) -> HFONT {
     unsafe { SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT }
 }
@@ -999,125 +1051,63 @@ fn fill_triangle(hdc: HDC, pts: &[POINT], color: u32) {
     }
 }
 
-/// Draw a connected polyline with a solid pen of the given width.
-fn polyline(hdc: HDC, pts: &[POINT], color: u32, width: i32) {
-    if pts.len() < 2 {
-        return;
-    }
-    unsafe {
-        let pen = CreatePen(PS_SOLID, width.max(1), color as COLORREF);
-        let old = SelectObject(hdc, pen as _);
-        MoveToEx(hdc, pts[0].x, pts[0].y, null_mut());
-        for p in &pts[1..] {
-            LineTo(hdc, p.x, p.y);
-        }
-        SelectObject(hdc, old);
-        DeleteObject(pen as _);
-    }
-}
-
-fn draw_focus(dis: &DRAWITEMSTRUCT, inset: i32) {
-    if dis.itemState & ODS_FOCUS != 0 {
-        let rc = dis.rcItem;
-        let fr = RECT {
-            left: rc.left + inset,
-            top: rc.top + inset,
-            right: rc.right - inset,
-            bottom: rc.bottom - inset,
-        };
-        unsafe { DrawFocusRect(dis.hDC, &fr) };
-    }
-}
-
-fn draw_push_button(dis: &DRAWITEMSTRUCT, theme: Theme) {
-    let pressed = dis.itemState & ODS_SELECTED != 0;
-    let face = if pressed { theme.btn_pressed } else { theme.btn_face };
-    fill(dis.hDC, &dis.rcItem, face);
+/// Sample text on the swatch's color, the way a list row shows it.
+fn draw_swatch(dis: &DRAWITEMSTRUCT, theme: Theme, color: u32) {
+    fill(dis.hDC, &dis.rcItem, color);
     frame(dis.hDC, &dis.rcItem, theme.btn_border);
-    let text = Wnd(dis.hwndItem).text();
     draw_text(
         dis.hDC,
-        &text,
+        &Wnd(dis.hwndItem).text(),
         &dis.rcItem,
-        theme.text,
+        theme::readable_text(color, theme.text),
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         control_font(dis.hwndItem),
     );
-    draw_focus(dis, 3);
 }
 
-fn draw_hotkey_box(dis: &DRAWITEMSTRUCT, theme: Theme, capturing: bool) {
-    fill(dis.hDC, &dis.rcItem, theme.ctrl_bg);
-    let border = if capturing { theme.sel_bg } else { theme.btn_border };
-    frame(dis.hDC, &dis.rcItem, border);
-    draw_text(
-        dis.hDC,
-        &Wnd(dis.hwndItem).text(),
-        &dis.rcItem,
-        theme.text,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        control_font(dis.hwndItem),
-    );
-    draw_focus(dis, 3);
-}
+/// A checkbox in dark mode: the native themed box, and the label in our text
+/// color, which the native painting ignores (it stays black).
+fn draw_dark_checkbox(cd: &NMCUSTOMDRAW, theme: Theme) {
+    let (hdc, rc, hwnd) = (cd.hdc, cd.rc, cd.hdr.hwndFrom);
+    let wnd = Wnd(hwnd);
+    let dpi = dpi_for(wnd);
+    let bst = wnd.send(BM_GETSTATE, 0, 0) as u32;
+    let enabled = unsafe { IsWindowEnabled(hwnd) } != 0;
+    // Each group of states is ordered normal, hot, pressed, disabled.
+    let state = if bst & BST_CHECKED != 0 { CBS_CHECKEDNORMAL } else { CBS_UNCHECKEDNORMAL }
+        + match () {
+            _ if !enabled => 3,
+            _ if bst & BST_PUSHED != 0 => 2,
+            _ if bst & BST_HOT != 0 => 1,
+            _ => 0,
+        };
+    fill(hdc, &rc, theme.bg);
 
-/// A label, or with `color` a swatch.
-fn draw_static(dis: &DRAWITEMSTRUCT, theme: Theme, color: Option<u32>) {
-    fill(dis.hDC, &dis.rcItem, color.unwrap_or(theme.bg));
-    if color.is_some() {
-        frame(dis.hDC, &dis.rcItem, theme.btn_border);
+    let mut size = SIZE { cx: 13 * dpi / 96, cy: 13 * dpi / 96 };
+    unsafe {
+        let style = with_wide_str("Button", |p| OpenThemeDataForDpi(hwnd, p, dpi as u32));
+        GetThemePartSize(style, hdc, BP_CHECKBOX, state, null(), TS_DRAW, &mut size);
+        let top = rc.top + (rc.bottom - rc.top - size.cy) / 2;
+        let glyph =
+            RECT { left: rc.left, top, right: rc.left + size.cx, bottom: top + size.cy };
+        DrawThemeBackground(style, hdc, BP_CHECKBOX, state, &glyph, null());
+        CloseThemeData(style);
     }
-    draw_text(
-        dis.hDC,
-        &Wnd(dis.hwndItem).text(),
-        &dis.rcItem,
-        color.map_or(theme.text, |bg| theme::readable_text(bg, theme.text)),
-        if color.is_some() { DT_CENTER } else { DT_LEFT } | DT_VCENTER | DT_SINGLELINE,
-        control_font(dis.hwndItem),
-    );
-}
 
-fn draw_checkbox(dis: &DRAWITEMSTRUCT, theme: Theme, checked: bool) {
-    let text_color = if dis.itemState & ODS_DISABLED != 0 { theme.btn_border } else { theme.text };
-    fill(dis.hDC, &dis.rcItem, theme.bg);
-    let rc = dis.rcItem;
-    let h = rc.bottom - rc.top;
-    let box_sz = (h - 4).clamp(12, 18);
-    let bx = rc.left + 2;
-    let by = rc.top + (h - box_sz) / 2;
-    let box_rc = RECT {
-        left: bx,
-        top: by,
-        right: bx + box_sz,
-        bottom: by + box_sz,
-    };
-    fill(dis.hDC, &box_rc, theme.ctrl_bg);
-    frame(dis.hDC, &box_rc, theme.btn_border);
-    if checked {
-        // Crisp vector tick: down-stroke then up-stroke, pen scaled to the box.
-        let pts = [
-            POINT { x: bx + box_sz * 22 / 100, y: by + box_sz * 52 / 100 },
-            POINT { x: bx + box_sz * 42 / 100, y: by + box_sz * 72 / 100 },
-            POINT { x: bx + box_sz * 78 / 100, y: by + box_sz * 28 / 100 },
-        ];
-        polyline(dis.hDC, &pts, text_color, (box_sz / 7).max(2));
+    let text = wnd.text();
+    let font = control_font(hwnd);
+    let color = if enabled { theme.text } else { theme.btn_border };
+    let mut label = rc;
+    label.left += size.cx + 4 * dpi / 96;
+    draw_text(hdc, &text, &label, color, DT_LEFT | DT_VCENTER | DT_SINGLELINE, font);
+
+    let cues_hidden = wnd.send(WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS != 0;
+    if bst & BST_FOCUS != 0 && !cues_hidden {
+        let (w, h) = text_size(hdc, &text, font);
+        let top = rc.top + (rc.bottom - rc.top - h) / 2;
+        let focus = RECT { left: label.left - 1, top, right: label.left + w + 1, bottom: top + h };
+        unsafe { DrawFocusRect(hdc, &focus) };
     }
-    let label_rc = RECT {
-        left: bx + box_sz + 6,
-        top: rc.top,
-        right: rc.right,
-        bottom: rc.bottom,
-    };
-    let text = Wnd(dis.hwndItem).text();
-    draw_text(
-        dis.hDC,
-        &text,
-        &label_rc,
-        text_color,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        control_font(dis.hwndItem),
-    );
-    draw_focus(dis, 1);
 }
 
 fn draw_status(dis: &DRAWITEMSTRUCT, theme: Theme) {
@@ -1144,24 +1134,11 @@ fn draw_status(dis: &DRAWITEMSTRUCT, theme: Theme) {
 }
 
 fn draw_owner_item(dis: &DRAWITEMSTRUCT, theme: Theme) {
-    if dis.CtlType == ODT_BUTTON {
-        let tag = ud(dis.hwndItem);
-        if tag & TAG_CHECKBOX != 0 {
-            draw_checkbox(dis, theme, tag & TAG_CHECKED != 0);
-        } else if tag & TAG_HOTKEY != 0 {
-            draw_hotkey_box(dis, theme, tag & TAG_CAPTURING != 0);
-        } else {
-            draw_push_button(dis, theme);
-        }
-    } else if dis.CtlType == ODT_STATIC {
-        let tag = ud(dis.hwndItem);
-        if tag & TAG_SWATCH != 0 {
-            draw_static(dis, theme, Some((tag >> SWATCH_SHIFT) as u32 & 0xFF_FFFF));
-        } else if tag & TAG_LABEL != 0 {
-            draw_static(dis, theme, None);
-        } else {
-            draw_status(dis, theme);
-        }
+    let tag = ud(dis.hwndItem);
+    if tag & TAG_SWATCH != 0 {
+        draw_swatch(dis, theme, (tag >> SWATCH_SHIFT) as u32 & 0xFF_FFFF);
+    } else {
+        draw_status(dis, theme);
     }
 }
 
@@ -1332,16 +1309,10 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             // Clicks, text edits and ComboBox choices only; controls also report
             // focus and pre-paint.
             let code = (wp >> 16) as u32 & 0xFFFF;
-            if !matches!(code, BN_CLICKED | BN_DOUBLECLICKED | EN_CHANGE | CBN_SELCHANGE) {
+            if !matches!(code, BN_CLICKED | EN_CHANGE | CBN_SELCHANGE) {
                 return 0;
             }
             let id = (wp & 0xFFFF) as u16;
-            let ctl = lp as HWND;
-            if !ctl.is_null() && ud(ctl) & TAG_CHECKBOX != 0 {
-                let checked = ud(ctl) & TAG_CHECKED != 0;
-                set_ud(ctl, TAG_CHECKBOX | if checked { 0 } else { TAG_CHECKED });
-                Wnd(ctl).invalidate();
-            }
             if let Some(h) = handler_ref::<H>(hwnd) {
                 h.on_event(Event::Command(id));
             }
@@ -1349,6 +1320,15 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_NOTIFY => {
             let nm = unsafe { &*(lp as *const NMHDR) };
+            if nm.code == NM_CUSTOMDRAW && ud(nm.hwndFrom) == TAG_CHECKBOX {
+                let cd = unsafe { &*(lp as *const NMCUSTOMDRAW) };
+                let theme = handler_ref::<H>(hwnd).map(|h| h.theme());
+                if let Some(theme) = theme.filter(|t| t.dark && cd.dwDrawStage == CDDS_PREPAINT) {
+                    draw_dark_checkbox(cd, theme);
+                    return CDRF_SKIPDEFAULT as LRESULT;
+                }
+                return CDRF_DODEFAULT as LRESULT;
+            }
             if get_class(nm.hwndFrom) == "SysListView32" {
                 if nm.code == NM_CUSTOMDRAW {
                     if let Some(h) = handler_ref::<H>(hwnd) {
@@ -1381,15 +1361,44 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
             if let Some(h) = handler_ref::<H>(hwnd) {
                 let theme = h.theme();
+                // Buttons and labels sit on the window, and the corners of a rounded
+                // button show this brush; fields have their own background.
+                let on_window = matches!(msg, WM_CTLCOLORSTATIC | WM_CTLCOLORBTN);
+                let bg = if on_window { theme.bg } else { theme.ctrl_bg };
                 let hdc = wp as HDC;
                 unsafe {
                     SetTextColor(hdc, theme.text as COLORREF);
-                    SetBkColor(hdc, theme.ctrl_bg as COLORREF);
+                    SetBkColor(hdc, bg as COLORREF);
                 }
-                return brush_for(theme.ctrl_bg) as LRESULT;
+                return brush_for(bg) as LRESULT;
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
+        // What the dialog manager does for a real dialog: the focus comes back to
+        // the same control, and Enter finds the default button.
+        WM_ACTIVATE => {
+            if wp as u32 & 0xFFFF == WA_INACTIVE {
+                let focus = unsafe { GetFocus() };
+                if unsafe { IsChild(hwnd, focus) } != 0 {
+                    unsafe { SetWindowLongPtrW(hwnd, EXTRA_FOCUS, focus as isize) };
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_SETFOCUS => {
+            unsafe {
+                let mut ctl = GetWindowLongPtrW(hwnd, EXTRA_FOCUS) as HWND;
+                if IsChild(hwnd, ctl) == 0 || IsWindowEnabled(ctl) == 0 {
+                    ctl = GetNextDlgTabItem(hwnd, null_mut(), 0);
+                }
+                SetFocus(ctl);
+            }
+            0
+        }
+        DM_GETDEFID => match unsafe { GetWindowLongPtrW(hwnd, EXTRA_DEFAULT) } {
+            0 => 0,
+            id => id | (DC_HASDEFID as LRESULT) << 16,
+        },
         WM_ERASEBKGND => {
             if let Some(h) = handler_ref::<H>(hwnd) {
                 let theme = h.theme();
@@ -1511,7 +1520,7 @@ fn register_class<H: Handler>(name: &str) {
         style: 0,
         lpfnWndProc: Some(wnd_proc::<H>),
         cbClsExtra: 0,
-        cbWndExtra: 0,
+        cbWndExtra: EXTRA_BYTES,
         hInstance: module(),
         hIcon: app_icon(dpi, SM_CXICON),
         hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
@@ -1570,6 +1579,8 @@ pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> Wnd {
     let boxed = Box::into_raw(Box::new(build(Wnd(hwnd)))) as isize;
     set_ud(hwnd, boxed);
     unsafe {
+        // Focus rectangles appear once the keyboard is used, as in a dialog.
+        SendMessageW(hwnd, WM_CHANGEUISTATE, UIS_INITIALIZE as WPARAM, 0);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
     }
@@ -1581,7 +1592,7 @@ pub fn pump() {
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         unsafe {
-            // IsDialogMessageW gives our plain windows Tab / arrow-key navigation.
+            // IsDialogMessageW gives our plain windows Tab, Enter and Esc handling.
             let root = GetAncestor(msg.hwnd, GA_ROOT);
             if root.is_null() || IsDialogMessageW(root, &msg) == 0 {
                 TranslateMessage(&msg);
