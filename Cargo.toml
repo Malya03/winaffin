@@ -1,6 +1,6 @@
 [package]
 name = "winaffin"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Minimal native Rust Win32 GUI utility to exclude selected windows from screen capture via SetWindowDisplayAffinity"
 license = "GPL-3.0-only"
