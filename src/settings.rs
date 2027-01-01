@@ -67,6 +67,11 @@ fn hotkey_or_default<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Hotkey>, 
     })
 }
 
+fn feedback_or_default<'de, D: Deserializer<'de>>(d: D) -> Result<HotkeyFeedback, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(HotkeyFeedback::deserialize(v).unwrap_or_default())
+}
+
 /// An empty string is a disabled hotkey.
 fn hotkey_string<S: Serializer>(h: &Option<Hotkey>, s: S) -> Result<S::Ok, S::Error> {
     match h {
@@ -182,6 +187,24 @@ fn key_name(vk: u32) -> String {
     name.to_owned()
 }
 
+/// What the screen shows after the hotkey hid or unhid a window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HotkeyFeedback {
+    #[default]
+    Toast,
+    Border,
+    Off,
+}
+
+impl HotkeyFeedback {
+    pub const ALL: [(HotkeyFeedback, &str); 3] = [
+        (HotkeyFeedback::Toast, "OSD Toast"),
+        (HotkeyFeedback::Border, "Window Border"),
+        (HotkeyFeedback::Off, "Off"),
+    ];
+}
+
 /// What a rule matches against.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -247,6 +270,8 @@ pub struct Settings {
     pub sort_ascending: bool,
     #[serde(serialize_with = "hotkey_string", deserialize_with = "hotkey_or_default")]
     pub hotkey: Option<Hotkey>,
+    #[serde(deserialize_with = "feedback_or_default")]
+    pub hotkey_feedback: HotkeyFeedback,
     pub dark_row_colors: RowColors,
     pub light_row_colors: RowColors,
     pub rules: Vec<AutoHideRule>,
@@ -262,6 +287,7 @@ impl Default for Settings {
             sort_column: 0,
             sort_ascending: true,
             hotkey: Some(Hotkey::DEFAULT),
+            hotkey_feedback: HotkeyFeedback::default(),
             dark_row_colors: RowColors::default(),
             light_row_colors: RowColors::default(),
             rules: Vec::new(),
@@ -354,17 +380,19 @@ mod tests {
         let s: Settings = serde_json::from_str(old).unwrap();
         assert!(s.watchdog && !s.rules[0].auto_unhide && s.hotkey == Some(Hotkey::DEFAULT));
 
-        let bad = r##"{"hotkey": "Bogus", "dark_row_colors": {"hidden": 7, "session": "#010203"},
+        let bad = r##"{"hotkey": "Bogus", "hotkey_feedback": "Bogus", "dark_row_colors": {"hidden": 7, "session": "#010203"},
             "rules": [{"target": "window", "pattern": "x", "enabled": true}]}"##;
         let s: Settings = serde_json::from_str(bad).unwrap();
         assert_eq!((s.hotkey, s.rules.len()), (Some(Hotkey::DEFAULT), 1));
+        assert_eq!(s.hotkey_feedback, HotkeyFeedback::Toast);
         assert_eq!(s.dark_row_colors.hidden, None);
         assert_eq!(s.dark_row_colors.session, Some(Color(ffi::rgb(1, 2, 3))));
 
-        let off = Settings { hotkey: None, ..s };
+        let off = Settings { hotkey: None, hotkey_feedback: HotkeyFeedback::Border, ..s };
         let json = serde_json::to_string(&off).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!((back.hotkey, back.dark_row_colors), (None, off.dark_row_colors));
+        assert_eq!(back.hotkey_feedback, HotkeyFeedback::Border);
     }
 
     #[test]

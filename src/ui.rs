@@ -13,8 +13,9 @@ use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_TIMEOUT, HWND};
 
 use crate::affinity::{self, AffinityStatus};
 use crate::ffi::WinError;
+use crate::overlay::{Outcome, Overlay};
 use crate::rules_ui;
-use crate::settings::Settings;
+use crate::settings::{HotkeyFeedback, Settings};
 use crate::settings_ui;
 use crate::theme;
 use crate::win32_ui::{
@@ -60,6 +61,7 @@ const ID_TRAY_EXIT: u16 = 132;
 
 const TIMER_WATCHDOG: u32 = 1;
 const TIMER_REFRESH: u32 = 2;
+const TIMER_OVERLAY: u32 = 3;
 
 const BTN_LABELS: [(&str, u16); 9] = [
     ("Hide", ID_HIDE),
@@ -73,6 +75,8 @@ const BTN_LABELS: [(&str, u16); 9] = [
     ("Settings...", ID_SETTINGS),
 ];
 const RULES_BTN_IDX: usize = 7;
+/// The first buttons act on the selected rows; the context menu repeats them.
+const ROW_ACTIONS: usize = 3;
 
 fn scale(dpi: i32, v: i32) -> i32 {
     v * dpi / 96
@@ -153,6 +157,8 @@ pub struct App {
     notice: Option<String>,
     rules_win: Option<Wnd>,
     settings_win: Option<Wnd>,
+    /// Hotkey feedback on the screen, until TIMER_OVERLAY.
+    overlay: Option<Overlay>,
     settings: Rc<RefCell<Settings>>,
     dpi: i32,
     dark: bool,
@@ -220,6 +226,7 @@ impl App {
             notice: None,
             rules_win: None,
             settings_win: None,
+            overlay: None,
             settings,
             dpi,
             dark,
@@ -670,6 +677,56 @@ impl App {
         };
         let exclude = affinity::read_status(fw.raw()) != AffinityStatus::Excluded;
         self.set_by_user(&[(pid, fw.raw())], exclude);
+        self.show_feedback(fw, exclude);
+    }
+
+    /// Show what the hotkey did to `target`. Pressing it again replaces the
+    /// previous feedback and restarts the timer.
+    fn show_feedback(&mut self, target: Wnd, exclude: bool) {
+        self.overlay = None;
+        let hidden = affinity::read_status(target.raw()) == AffinityStatus::Excluded;
+        let (outcome, message) = match (hidden == exclude, hidden) {
+            (true, true) => (Outcome::Hidden, "HIDDEN FROM CAPTURE"),
+            (true, false) => (Outcome::Visible, "VISIBLE IN CAPTURE"),
+            (false, _) => (Outcome::Failed, self.notice.as_deref().unwrap_or("Could not change the window")),
+        };
+        let mode = self.settings.borrow().hotkey_feedback;
+        let ms = match mode {
+            HotkeyFeedback::Toast => {
+                let name = win_enum::display_name(target.raw()).unwrap_or_default();
+                self.overlay =
+                    Overlay::toast(target, outcome, name, message.to_owned(), self.dark);
+                1300
+            }
+            HotkeyFeedback::Border => {
+                self.overlay = Overlay::border(target, outcome);
+                800
+            }
+            HotkeyFeedback::Off => return,
+        };
+        self.main.set_timer(TIMER_OVERLAY, ms);
+    }
+
+    /// The row actions of the top buttons. Right-clicking outside the selection
+    /// moves it to that row first.
+    fn show_row_menu(&self, clicked: Option<usize>) {
+        let selected = self.list.selected_indices();
+        let at = match clicked {
+            Some(row) => {
+                if !selected.contains(&row) {
+                    self.list.select_only(row);
+                }
+                None
+            }
+            None => {
+                let focused = self.list.focused_index().filter(|r| selected.contains(r));
+                let Some(row) = focused.or(selected.first().copied()) else {
+                    return;
+                };
+                Some(self.list.menu_point(row))
+            }
+        };
+        win32_ui::show_popup(self.main, &BTN_LABELS[..ROW_ACTIONS], at);
     }
 
     fn watchdog_tick(&mut self) {
@@ -890,7 +947,12 @@ impl Handler for App {
             Event::ColumnClick(col) => self.on_column_click(col),
             Event::Timer(TIMER_WATCHDOG) => self.watchdog_tick(),
             Event::Timer(TIMER_REFRESH) => self.refresh(),
+            Event::Timer(TIMER_OVERLAY) => {
+                self.main.kill_timer(TIMER_OVERLAY);
+                self.overlay = None;
+            }
             Event::Timer(_) => {}
+            Event::RowMenu(row) => self.show_row_menu(row),
             Event::Hotkey => self.toggle_foreground(),
             Event::TrayLeft => self.main.focus(),
             Event::TrayRight => {
@@ -899,9 +961,7 @@ impl Handler for App {
                     ("Unhide All & Exit", ID_TRAY_UNHIDE_EXIT),
                     ("Exit", ID_TRAY_EXIT),
                 ];
-                if let Some(cmd) = win32_ui::show_popup(self.main, &items) {
-                    self.on_command(cmd);
-                }
+                win32_ui::show_popup(self.main, &items, None);
             }
             Event::ThemeChanged => {
                 self.dark = theme::system_is_dark();

@@ -6,6 +6,7 @@
 
 mod affinity;
 mod ffi;
+mod overlay;
 mod pe;
 mod rules_ui;
 mod settings;

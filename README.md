@@ -28,8 +28,11 @@ result is a single self-contained `.exe`.
 - **Watchdog** — periodically re-applies affinity so windows stay hidden if they recreate or
   reset their capture state.
 - **Global hotkey** (`Ctrl+Shift+H` by default) to hide / unhide the window you are currently using.
-- **Settings window** to change or disable the hotkey and to pick the row highlight colors for the
-  dark and the light theme.
+- **Hotkey feedback** — a small toast or a border around the window shows what the hotkey did. Both
+  are themselves excluded from capture, and can be turned off.
+- **Context menu** in the window list with Hide, Unhide and Hide Process.
+- **Settings window** to change or disable the hotkey, choose its feedback and pick the row
+  highlight colors for the dark and the light theme.
 - **System tray** — minimize to the notification area and restore from it.
 - **Automatic Light/Dark theme sync** — follows the Windows app theme live
   (`WM_SETTINGCHANGE` / `SetWindowTheme`).

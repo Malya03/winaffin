@@ -119,6 +119,11 @@ pub fn target_pid(hwnd: HWND) -> Option<u32> {
     owner_pids(hwnd).map(|(_, target)| target)
 }
 
+/// Friendly name of the program a window belongs to.
+pub fn display_name(hwnd: HWND) -> Option<String> {
+    owner_pids(hwnd).and_then(|(client, _)| process_name(client))
+}
+
 fn probe(pid: u32, hwnd: HWND) -> (TargetArch, AffinityStatus) {
     let status = affinity::read_status(hwnd);
     let arch = match OwnedHandle::new(unsafe {

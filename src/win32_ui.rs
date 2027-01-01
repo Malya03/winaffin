@@ -1,6 +1,7 @@
 //! Safe, themed Win32 widget toolkit for winaffin.
 //!
-//! This is the ONLY UI module allowed to use `unsafe`. It owns the window
+//! Together with overlay.rs this is the ONLY UI module allowed to use `unsafe`.
+//! It owns the window
 //! class, the single generic `wnd_proc` bridge, every control, the custom
 //! painting where no native control fits (list rows and header, color swatches,
 //! status strip, dark checkbox labels), the tray icon and menus. Application
@@ -18,7 +19,7 @@ use windows_sys::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect, FrameRect,
+    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect, FrameRect,
     GetDC, GetStockObject, GetTextExtentPoint32W, InvalidateRect, Polygon, RedrawWindow, ReleaseDC,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET, DT_CALCRECT,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT,
@@ -37,16 +38,16 @@ use windows_sys::Win32::UI::Controls::{
     SetWindowTheme, BP_CHECKBOX, BST_CHECKED, BST_HOT, CBS_CHECKEDNORMAL, CBS_UNCHECKEDNORMAL,
     CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDRF_DODEFAULT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, COMBOBOXINFO, DRAWITEMSTRUCT,
-    HDITEMW, HDI_TEXT, HDM_GETITEMCOUNT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK,
+    HDITEMW, HDI_TEXT, HDM_GETITEMCOUNT, HDM_GETITEMRECT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK,
     ILD_TRANSPARENT, I_IMAGENONE, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE,
     LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED,
-    LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETCOLUMNWIDTH, LVM_GETHEADER,
+    LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETHEADER,
     LVM_GETIMAGELIST, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETITEMTEXTW,
     LVM_GETITEMW, LVM_GETNEXTITEM, LVM_GETSUBITEMRECT, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
     LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
     LVM_SETITEMSTATE, LVM_SETITEMW, LVNI_FOCUSED, LVNI_SELECTED, LVN_COLUMNCLICK,
     LVN_ITEMCHANGED, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, NMCUSTOMDRAW, NMHDR,
-    NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, TS_DRAW,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, NM_RCLICK, TS_DRAW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, OpenThemeDataForDpi,
@@ -78,7 +79,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
     MB_ICONERROR, MB_OK, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXICON, SM_CXSMICON, SW_HIDE,
     SW_RESTORE, SW_SHOW, SYSTEM_METRICS_INDEX, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_CONTEXTMENU, WM_APP, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
     WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
     WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -155,7 +156,7 @@ fn brush_for(color: u32) -> HBRUSH {
     })
 }
 
-fn module() -> HINSTANCE {
+pub fn module() -> HINSTANCE {
     unsafe { GetModuleHandleW(null()) }
 }
 
@@ -213,6 +214,8 @@ pub enum Event {
     Resize,
     Command(u16),
     ColumnClick(i32),
+    /// A context menu is wanted: on the right-clicked row, or from the keyboard.
+    RowMenu(Option<usize>),
     Timer(u32),
     Hotkey,
     /// A HotkeyBox captured (MOD_* flags, key), or was cancelled.
@@ -401,7 +404,7 @@ pub fn text_width(font: &Font, s: &str) -> i32 {
 
 // --- font ---
 
-pub struct Font(HFONT);
+pub struct Font(pub HFONT);
 
 impl Font {
     pub fn new(dpi: i32, face: &str, pt: i32) -> Font {
@@ -892,6 +895,21 @@ impl ListView {
             .send(LVM_SETITEMSTATE, row, &it as *const LVITEMW as LPARAM);
     }
 
+    /// Select only `row`.
+    pub fn select_only(self, row: usize) {
+        self.set_selection(usize::MAX, false, false); // -1: every row
+        self.set_selection(row, true, true);
+    }
+    /// Scroll `row` into view and return the screen position just below its
+    /// label, where a menu opened from the keyboard goes.
+    pub fn menu_point(self, row: usize) -> (i32, i32) {
+        self.0.send(LVM_ENSUREVISIBLE, row, 0);
+        let rc = self.item_rect(row, LVIR_LABEL);
+        let mut pt = POINT { x: rc.left, y: rc.bottom };
+        unsafe { ClientToScreen(self.0 .0, &mut pt) };
+        (pt.x, pt.y)
+    }
+
     /// The list gets the Explorer style for its scrollbar only. That style also
     /// draws faint column guidelines down the client, so rows are fully
     /// owner-drawn and the area below them is repainted (see list_customdraw).
@@ -906,6 +924,9 @@ impl ListView {
         let hs = self.hs();
         if !hs.is_null() {
             unsafe { (*hs).theme = theme };
+            if !hdr.is_null() {
+                unsafe { SetWindowSubclass(hdr, Some(header_subclass), SUBCLASS_ID, hs as usize) };
+            }
         }
         self.0.invalidate();
         if !hdr.is_null() {
@@ -980,33 +1001,36 @@ fn tray_data(owner: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
-/// Show a context menu at the cursor and return the chosen command id.
-pub fn show_popup(owner: Wnd, items: &[(&str, u16)]) -> Option<u16> {
+/// Show a context menu at a screen position, by default the cursor. The choice
+/// arrives as Event::Command, like a button click.
+pub fn show_popup(owner: Wnd, items: &[(&str, u16)], at: Option<(i32, i32)>) {
     unsafe {
         let menu = CreatePopupMenu();
         for (label, id) in items {
             with_wide_str(label, |p| AppendMenuW(menu, MF_STRING, *id as usize, p));
         }
         let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
+        match at {
+            Some((x, y)) => pt = POINT { x, y },
+            None => _ = GetCursorPos(&mut pt),
+        }
         SetForegroundWindow(owner.0);
-        let cmd = TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_RETURNCMD, pt.x, pt.y, owner.0, null());
+        TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, owner.0, null());
         DestroyMenu(menu);
-        (cmd != 0).then_some(cmd as u16)
     }
 }
 
 // --- painting helpers ---
 
-fn fill(hdc: HDC, rc: &RECT, color: u32) {
+pub fn fill(hdc: HDC, rc: &RECT, color: u32) {
     unsafe { FillRect(hdc, rc, brush_for(color)) };
 }
 
-fn frame(hdc: HDC, rc: &RECT, color: u32) {
+pub fn frame(hdc: HDC, rc: &RECT, color: u32) {
     unsafe { FrameRect(hdc, rc, brush_for(color)) };
 }
 
-fn draw_text(hdc: HDC, text: &str, rc: &RECT, color: u32, flags: u32, font: HFONT) {
+pub fn draw_text(hdc: HDC, text: &str, rc: &RECT, color: u32, flags: u32, font: HFONT) {
     unsafe {
         let old = if font.is_null() {
             null_mut()
@@ -1227,9 +1251,30 @@ fn header_item_text(header: HWND, col: i32) -> String {
     from_wide(&buf)
 }
 
+/// Header background with its bottom border, for a column or the empty tail.
+fn fill_header(hdc: HDC, rc: &RECT, theme: Theme) {
+    fill(hdc, rc, theme.btn_face);
+    fill(hdc, &RECT { top: rc.bottom - 1, ..*rc }, theme.border);
+}
+
+/// The header right of its last column, which the control itself would paint
+/// in a system color.
+fn draw_header_tail(hdc: HDC, header: HWND, theme: Theme) {
+    let wnd = Wnd(header);
+    let (right, bottom) = wnd.client_size();
+    let mut last = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let count = wnd.send(HDM_GETITEMCOUNT, 0, 0);
+    if count > 0 {
+        wnd.send(HDM_GETITEMRECT, count as WPARAM - 1, &mut last as *mut RECT as LPARAM);
+    }
+    if last.right < right {
+        fill_header(hdc, &RECT { left: last.right, top: 0, right, bottom }, theme);
+    }
+}
+
 fn draw_header_item(hdc: HDC, rc: RECT, col: i32, hs: &HeaderState, header: HWND) {
     let theme = hs.theme;
-    fill(hdc, &rc, theme.btn_face);
+    fill_header(hdc, &rc, theme);
     let div = RECT {
         left: rc.right - 1,
         top: rc.top,
@@ -1284,7 +1329,11 @@ extern "system" fn list_subclass(
             let cd = unsafe { &mut *(lp as *mut NMCUSTOMDRAW) };
             let hs = unsafe { &*(refdata as *const HeaderState) };
             return match cd.dwDrawStage {
-                CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
+                CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT,
+                CDDS_POSTPAINT => {
+                    draw_header_tail(cd.hdc, hdr, hs.theme);
+                    CDRF_DODEFAULT as LRESULT
+                }
                 CDDS_ITEMPREPAINT => {
                     draw_header_item(cd.hdc, cd.rc, cd.dwItemSpec as i32, hs, hdr);
                     CDRF_SKIPDEFAULT as LRESULT
@@ -1292,6 +1341,24 @@ extern "system" fn list_subclass(
                 _ => CDRF_DODEFAULT as LRESULT,
             };
         }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+/// Erases the header in its own color, so that resizing a column does not flash.
+extern "system" fn header_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    refdata: usize,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        let hs = unsafe { &*(refdata as *const HeaderState) };
+        let (right, bottom) = Wnd(hwnd).client_size();
+        fill_header(wp as HDC, &RECT { left: 0, top: 0, right, bottom }, hs.theme);
+        return 1;
     }
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
@@ -1341,12 +1408,26 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         ListView(Wnd(nm.hwndFrom)).redraw_row(nlv.iItem as usize);
                     }
                 }
+                if nm.code == NM_RCLICK {
+                    let row = unsafe { &*(lp as *const NMITEMACTIVATE) }.iItem;
+                    if let (Ok(row), Some(h)) = (usize::try_from(row), handler_ref::<H>(hwnd)) {
+                        h.on_event(Event::RowMenu(Some(row)));
+                    }
+                    return 1; // handled: no WM_CONTEXTMENU for the mouse
+                }
                 if nm.code == LVN_COLUMNCLICK {
                     let nlv = unsafe { &*(lp as *const NMLISTVIEW) };
                     if let Some(h) = handler_ref::<H>(hwnd) {
                         h.on_event(Event::ColumnClick(nlv.iSubItem));
                     }
                 }
+            }
+            0
+        }
+        // Shift+F10 or the Menu key: the position is -1.
+        WM_CONTEXTMENU if lp as i32 == -1 && get_class(wp as HWND) == "SysListView32" => {
+            if let Some(h) = handler_ref::<H>(hwnd) {
+                h.on_event(Event::RowMenu(None));
             }
             0
         }

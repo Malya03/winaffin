@@ -7,10 +7,10 @@ use std::rc::Rc;
 use windows_sys::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED;
 
 use crate::ffi::WinResult;
-use crate::settings::{Color, Hotkey, Settings};
+use crate::settings::{Color, Hotkey, HotkeyFeedback, Settings};
 use crate::theme;
 use crate::win32_ui::{
-    self, Button, Edit, Event, Font, Handler, HotkeyBox, Label, Swatch, Theme, Wnd, WindowCfg,
+    self, Button, ComboBox, Edit, Event, Font, Handler, HotkeyBox, Label, Swatch, Theme, Wnd, WindowCfg,
     CTRL_H, FONT_PT, GAP, MARGIN,
 };
 
@@ -22,6 +22,7 @@ const ID_HOTKEY: u16 = 301;
 const ID_HOTKEY_DEFAULT: u16 = 302;
 const ID_HOTKEY_CLEAR: u16 = 303;
 const ID_COLORS_DEFAULT: u16 = 304;
+const ID_FEEDBACK: u16 = 305;
 const ID_EDIT: u16 = 310; // + row
 const ID_PICK: u16 = 320; // + row
 
@@ -87,6 +88,8 @@ struct SettingsDialog {
     hotkey_box: HotkeyBox,
     hotkey_default: Button,
     hotkey_clear: Button,
+    feedback_label: Label,
+    feedback: ComboBox,
     dark_label: Label,
     light_label: Label,
     rows: [ColorRow; 4],
@@ -115,7 +118,7 @@ impl SettingsDialog {
             s.light_row_colors.hidden,
             s.light_row_colors.session,
         ];
-        let hotkey = s.hotkey;
+        let (hotkey, shown) = (s.hotkey, s.hotkey_feedback);
         if s.hide_self {
             win32_ui::set_self_affinity(win, true);
         }
@@ -127,6 +130,14 @@ impl SettingsDialog {
         let reset = format!("Reset Default ({})", Hotkey::DEFAULT);
         let hotkey_default = Button::create(win, ID_HOTKEY_DEFAULT, &reset);
         let hotkey_clear = Button::create(win, ID_HOTKEY_CLEAR, "Clear (Disabled)");
+        let feedback_label = Label::create(win, "Hotkey feedback:");
+        let feedback = ComboBox::create(win, ID_FEEDBACK);
+        for (i, (value, label)) in HotkeyFeedback::ALL.into_iter().enumerate() {
+            feedback.add_item(label);
+            if value == shown {
+                feedback.select(i);
+            }
+        }
         let dark_label = Label::create(win, "Row colors in the dark theme:");
         let light_label = Label::create(win, "Row colors in the light theme:");
         let rows = std::array::from_fn(|i| {
@@ -148,6 +159,8 @@ impl SettingsDialog {
             hotkey_box,
             hotkey_default,
             hotkey_clear,
+            feedback_label,
+            feedback,
             dark_label,
             light_label,
             rows,
@@ -178,6 +191,8 @@ impl SettingsDialog {
             self.hotkey_box.wnd(),
             self.hotkey_default.wnd(),
             self.hotkey_clear.wnd(),
+            self.feedback_label.wnd(),
+            self.feedback.wnd(),
             self.dark_label.wnd(),
             self.light_label.wnd(),
             self.colors_default.wnd(),
@@ -223,6 +238,11 @@ impl SettingsDialog {
             b.wnd().move_to(x, y, button_w(b), row_h);
             x += button_w(b) + gap;
         }
+        y += row_h + gap;
+        self.feedback_label.wnd().move_to(m, y, label_w, row_h);
+        // The height is the drop-down's.
+        self.feedback.wnd().move_to(m + label_w, y, px(140), px(200));
+        self.feedback.set_height(row_h);
         y += row_h + m;
 
         let pick_w = button_w(self.rows[0].pick);
@@ -299,6 +319,7 @@ impl SettingsDialog {
         }
         let mut s = self.settings.borrow_mut();
         s.hotkey = self.hotkey;
+        s.hotkey_feedback = HotkeyFeedback::ALL[self.feedback.selected()].0;
         [s.dark_row_colors.hidden, s.dark_row_colors.session] = [custom[0], custom[1]];
         [s.light_row_colors.hidden, s.light_row_colors.session] = [custom[2], custom[3]];
         s.save();
@@ -388,7 +409,7 @@ pub fn open(main: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> Wnd {
         class_name: "WinAffinSettingsWindow",
         title: "Settings",
         width: 540,
-        height: 380,
+        height: 410,
         owner: Some(main),
     };
     win32_ui::spawn(cfg, move |win| SettingsDialog::new(win, main, settings, dark))
