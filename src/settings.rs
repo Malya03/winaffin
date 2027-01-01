@@ -6,7 +6,9 @@
 
 use std::cell::OnceCell;
 use std::fmt;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use regex::Regex;
@@ -309,22 +311,41 @@ impl Settings {
 
     /// Load from disk, falling back to defaults on any error.
     pub fn load() -> Settings {
-        Self::file()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::file().map_or_else(Settings::default, |p| Self::load_from(&p))
+    }
+
+    /// An unreadable file is set aside as settings.json.bad: the next save would
+    /// overwrite it, and the user's rules with it.
+    fn load_from(path: &Path) -> Settings {
+        let text = match fs::read_to_string(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Settings::default(),
+            text => text.ok(),
+        };
+        text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| {
+            let _ = fs::rename(path, path.with_extension("json.bad"));
+            Settings::default()
+        })
     }
 
     /// Write pretty JSON, creating the directory as needed. Errors are ignored
     /// (settings persistence must never crash the UI).
     pub fn save(&self) {
-        let Some(path) = Self::file() else { return };
+        if let Some(path) = Self::file() {
+            let _ = self.save_to(&path);
+        }
+    }
+
+    /// Replaces the file in one step, so a crash cannot leave half of it.
+    fn save_to(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            fs::create_dir_all(dir)?;
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
-        }
+        let tmp = path.with_extension("json.tmp");
+        let mut file = File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, path)
     }
 
     pub fn active_rule_count(&self) -> usize {
@@ -404,6 +425,40 @@ mod tests {
         assert_eq!((back.hotkey, back.dark_row_colors), (None, off.dark_row_colors));
         assert_eq!(back.hotkey_feedback, HotkeyFeedback::Border);
         assert_eq!(back.notification_visible_color, off.notification_visible_color);
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_and_a_save_replaces_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("winaffin-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let bad = dir.join("settings.json.bad");
+        let files = || fs::read_dir(&dir).unwrap().count();
+
+        // The first start: no file is normal.
+        assert!(!Settings::load_from(&path).watchdog && !dir.exists());
+
+        let mut s = Settings { watchdog: true, ..Settings::default() };
+        s.save_to(&path).unwrap();
+        s.rules.push(AutoHideRule::new(RuleTarget::Window, "x".into(), true));
+        s.save_to(&path).unwrap();
+        let back = Settings::load_from(&path);
+        assert!(back.watchdog && back.rules.len() == 1);
+        assert_eq!(files(), 1); // no temporary file left
+
+        // A save that fails leaves the old file alone.
+        let (tmp, old) = (dir.join("settings.json.tmp"), fs::read(&path).unwrap());
+        fs::create_dir(&tmp).unwrap();
+        assert!(Settings::default().save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        fs::remove_dir(&tmp).unwrap();
+
+        for broken in [&b"{\"rules\": ["[..], b"\xFF"] {
+            fs::write(&path, broken).unwrap();
+            assert!(!Settings::load_from(&path).watchdog);
+            assert!(!path.exists());
+            assert_eq!(fs::read(&bad).unwrap(), broken);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

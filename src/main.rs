@@ -16,6 +16,9 @@ mod ui;
 mod win32_ui;
 mod win_enum;
 
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
@@ -39,6 +42,24 @@ fn os_build() -> u32 {
     let mut vi: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
     vi.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
     if unsafe { f(&mut vi) } == 0 { vi.dwBuildNumber } else { 0 }
+}
+
+/// COM on this thread, which the shell functions for icons and for Run as Admin need.
+struct Com;
+
+impl Com {
+    /// None on failure, which must not be balanced with CoUninitialize.
+    fn init() -> Option<Com> {
+        let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), flags) };
+        (hr >= 0).then_some(Com) // S_OK or S_FALSE
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
 }
 
 fn main() {
@@ -65,6 +86,7 @@ fn main() {
         return;
     }
 
+    let _com = Com::init();
     if let Err(e) = ui::run() {
         win32_ui::error_box(&format!("Fatal error: {e}"));
     }

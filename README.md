@@ -24,7 +24,7 @@ result is a single self-contained `.exe`.
 - **Regex auto-hide rules** — match windows by title or process name; rules are persisted as
   pretty JSON at `%APPDATA%\winaffin\settings.json` and re-applied automatically. A Window rule
   can also unhide a window again once its title stops matching; windows you hid yourself are
-  never unhidden by a rule.
+  never unhidden by a rule. A settings file that cannot be read is kept as `settings.json.bad`.
 - **Watchdog** — periodically re-applies affinity so windows stay hidden if they recreate or
   reset their capture state.
 - **Global hotkey** (`Ctrl+Shift+H` by default) to hide / unhide the window you are currently using.

@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
-use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_FORMAT};
 use windows_sys::Win32::UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
 
@@ -92,10 +92,12 @@ pub fn is_class(hwnd: HWND, name: &str) -> bool {
     eq_wide(&buf[..n.max(0) as usize], name)
 }
 
-/// Full path of a process image; `buf` holds it with a NUL.
-pub fn image_path(proc: HANDLE, buf: &mut [u16]) -> Option<&[u16]> {
+/// Full path of a process image; `buf` holds it with a NUL. Anything periodic should
+/// ask for PROCESS_NAME_NATIVE: finding the drive letter for PROCESS_NAME_WIN32 costs
+/// device I/O on every call.
+pub fn image_path(proc: HANDLE, format: PROCESS_NAME_FORMAT, buf: &mut [u16]) -> Option<&[u16]> {
     let mut len = buf.len() as u32;
-    (unsafe { QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len) } != 0)
+    (unsafe { QueryFullProcessImageNameW(proc, format, buf.as_mut_ptr(), &mut len) } != 0)
         .then(|| &buf[..len as usize])
 }
 

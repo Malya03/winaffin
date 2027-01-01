@@ -31,7 +31,9 @@ use windows_sys::Win32::System::SystemServices::{
     SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_NATIVE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, GetComboBoxInfo, GetThemePartSize, ImageList_Create,
     ImageList_Destroy, ImageList_Draw, ImageList_GetIconSize, ImageList_ReplaceIcon,
@@ -68,7 +70,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DispatchMessageW, GetAncestor, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetNextDlgTabItem, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW, IsIconic, IsWindow, KillTimer, LoadCursorW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
     LoadImageW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
     SetClassLongPtrW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, BM_GETCHECK,
@@ -308,6 +310,9 @@ impl Wnd {
             SetForegroundWindow(self.0);
         }
     }
+    pub fn is_visible(self) -> bool {
+        unsafe { IsWindowVisible(self.0) != 0 }
+    }
     pub fn is_alive(self) -> bool {
         unsafe { IsWindow(self.0) != 0 }
     }
@@ -472,15 +477,22 @@ impl ImageList {
         let cy = scale(dpi, 16);
         ImageList(unsafe { ImageList_Create(cy, cy, ILC_COLOR32 | ILC_MASK, 16, 16) })
     }
-    /// Extract the small shell icon of a process image; -1 on failure.
-    pub fn icon_index_for_pid(&self, pid: u32) -> i32 {
+    /// Extract the small shell icon of the program at the native path `image`, which
+    /// process `pid` runs; -1 on failure.
+    pub fn icon_index_for_pid(&self, pid: u32, image: &str) -> i32 {
         let Ok(h) =
             OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
         else {
             return -1;
         };
         let mut buf = [0u16; 1024];
-        let Some(path) = image_path(h.get(), &mut buf) else {
+        // The id may have been reused, and the icon is kept for `image`.
+        let same = image_path(h.get(), PROCESS_NAME_NATIVE, &mut buf).is_some_and(|p| from_wide(p) == image);
+        if !same {
+            return -1;
+        }
+        // The shell needs a path with a drive letter.
+        let Some(path) = image_path(h.get(), PROCESS_NAME_WIN32, &mut buf) else {
             return -1;
         };
         let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };

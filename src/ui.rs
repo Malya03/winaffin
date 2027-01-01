@@ -10,7 +10,9 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_TIMEOUT, HWND};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, ERROR_TIMEOUT, HWND,
+};
 
 use crate::affinity::{self, AffinityStatus};
 use crate::ffi::WinError;
@@ -136,6 +138,7 @@ pub struct App {
     chk_rules: CheckBox,
     imagelist: ImageList,
     font: Font,
+    /// By WindowInfo::image. Failures are not kept.
     icon_cache: HashMap<String, i32>,
     windows: Vec<WindowInfo>,
     filtered: Vec<usize>,
@@ -415,12 +418,15 @@ impl App {
             if old.is_none() {
                 self.list.insert_row(row, "");
             }
-            if old.is_none_or(|o| o.window.name != w.name) {
-                let icon = match self.icon_cache.get(&w.name) {
+            if old.is_none_or(|o| o.window.image != w.image) {
+                let icon = match self.icon_cache.get(&w.image) {
                     Some(&icon) => icon,
+                    None if w.image.is_empty() => -1,
                     None => {
-                        let icon = self.imagelist.icon_index_for_pid(w.display_pid);
-                        self.icon_cache.insert(w.name.clone(), icon);
+                        let icon = self.imagelist.icon_index_for_pid(w.display_pid, &w.image);
+                        if icon >= 0 {
+                            self.icon_cache.insert(w.image.clone(), icon);
+                        }
                         icon
                     }
                 };
@@ -467,9 +473,24 @@ impl App {
         self.apply_rules();
     }
 
+    /// In the tray nobody sees the list, and only the rules need it.
+    fn refresh_tick(&mut self) {
+        if self.main.is_visible() || self.settings.borrow().auto_hide_rules_enabled {
+            self.refresh();
+        }
+    }
+
+    /// Show the window again, with the refreshes it missed in the tray.
+    fn restore(&mut self) {
+        if !self.main.is_visible() && self.settings.borrow().auto_refresh {
+            self.refresh();
+        }
+        self.main.focus();
+    }
+
     fn reload(&mut self) {
         let (sel, foc) = self.capture_sel();
-        self.windows = win_enum::enumerate(self.main.raw());
+        self.windows = win_enum::enumerate(self.main.raw(), std::mem::take(&mut self.windows));
         self.fill_and_restore(&sel, foc);
     }
 
@@ -482,7 +503,7 @@ impl App {
     /// Forget closed windows, so nothing is injected on their behalf.
     fn prune(&mut self) {
         self.managed
-            .retain(|&(pid, hwnd)| win_enum::target_pid(hwnd) == Some(pid));
+            .retain(|&(pid, hwnd)| win_enum::owned_by(hwnd, pid));
         self.attempted.0.retain(|&h, _| Wnd(h).is_alive());
         // Closed windows read as Unknown, so this drops them too.
         self.session_hidden
@@ -529,6 +550,12 @@ impl App {
         let mut failed = 0;
         let mut last = None;
         for &(pid, hwnd) in targets {
+            // The list may be old: the window can be closed and its ids reused.
+            if !win_enum::owned_by(hwnd, pid) {
+                failed += 1;
+                last = Some(WinError(ERROR_INVALID_WINDOW_HANDLE));
+                continue;
+            }
             if !exclude {
                 self.attempted.settle(hwnd);
             }
@@ -776,6 +803,13 @@ impl App {
             ID_REFRESH => {
                 self.attempted.0.clear();
                 self.notice = None;
+                // Ask about every process again, and for the icons that failed.
+                for w in &mut self.windows {
+                    w.resolved = false;
+                }
+                for r in &mut self.shown {
+                    r.window.image.clear();
+                }
                 self.refresh();
             }
             ID_RUNAS => {
@@ -839,7 +873,7 @@ impl App {
                 self.attempted.0.clear();
                 self.refresh();
             }
-            ID_TRAY_RESTORE => self.main.focus(),
+            ID_TRAY_RESTORE => self.restore(),
             ID_TRAY_UNHIDE_EXIT => {
                 // No refresh before exit: the rules could hide a new window.
                 self.unhide_all();
@@ -863,7 +897,7 @@ impl Handler for App {
             Event::Command(id) => self.on_command(id),
             Event::ColumnClick(col) => self.on_column_click(col),
             Event::Timer(TIMER_WATCHDOG) => self.watchdog_tick(),
-            Event::Timer(TIMER_REFRESH) => self.refresh(),
+            Event::Timer(TIMER_REFRESH) => self.refresh_tick(),
             Event::Timer(TIMER_OVERLAY) => {
                 self.main.kill_timer(TIMER_OVERLAY);
                 self.overlay = None;
@@ -871,7 +905,7 @@ impl Handler for App {
             Event::Timer(_) => {}
             Event::RowMenu(row) => self.show_row_menu(row),
             Event::Hotkey => self.toggle_foreground(),
-            Event::TrayLeft => self.main.focus(),
+            Event::TrayLeft => self.restore(),
             Event::TrayRight => {
                 let items = &[
                     ("Restore", ID_TRAY_RESTORE),
