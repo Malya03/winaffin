@@ -22,9 +22,11 @@ use windows_sys::Win32::System::Threading::{
     CreateRemoteThread, GetExitCodeThread, OpenProcess, WaitForSingleObject, PROCESS_CREATE_THREAD,
     PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
 
-use crate::ffi::{wide, OwnedHandle, WinError, WinResult, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+use crate::ffi::{wide, OwnedHandle, WinError, WinResult};
 use crate::pe::{self, TargetArch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,14 +166,13 @@ fn wrap_x86_loadlib(str_ptr: u32, func: u32) -> ([u8; 64], usize) {
 // --- remote execution ---
 
 fn write_remote(proc: HANDLE, mem: &RemoteMemory, data: &[u8]) -> WinResult<()> {
-    let mut written = 0usize;
     let ok = unsafe {
         WriteProcessMemory(
             proc,
             mem.ptr,
             data.as_ptr() as *const c_void,
             data.len(),
-            &mut written,
+            std::ptr::null_mut(),
         )
     };
     if ok == 0 {

@@ -6,11 +6,11 @@ use std::rc::Rc;
 
 use regex::Regex;
 
+use crate::ffi::WinResult;
 use crate::settings::{AutoHideRule, RuleTarget, Settings};
-use crate::theme;
 use crate::win32_ui::{
-    self, Button, CheckBox, ComboBox, Edit, Event, Font, Handler, Label, ListView, Theme, Wnd,
-    WindowCfg, CHECK_H, CTRL_H, FONT_PT, GAP, MARGIN,
+    self, scale, Button, CheckBox, ComboBox, Edit, Event, Font, Handler, Label, ListView, Wnd,
+    WindowCfg, CHECK_H, CTRL_H, GAP, MARGIN,
 };
 
 const ID_COMBO: u16 = 200;
@@ -25,9 +25,9 @@ const ID_TOGGLE_AUTO: u16 = 208;
 
 const PATTERN_CUE: &str = "Regex pattern, e.g. ^Private";
 
-fn scale(dpi: i32, v: i32) -> i32 {
-    v * dpi / 96
-}
+/// Column titles and unscaled widths; the last one takes the rest (fit_pattern).
+const COLS: [(&str, i32); 4] =
+    [("Enabled", 86), ("Target", 90), ("Auto-unhide", 110), ("Pattern", 160)];
 
 struct RulesDialog {
     win: Wnd,
@@ -44,13 +44,12 @@ struct RulesDialog {
     settings: Rc<RefCell<Settings>>,
     font: Font,
     dpi: i32,
-    dark: bool,
 }
 
 impl RulesDialog {
-    fn new(win: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> RulesDialog {
+    fn new(win: Wnd, settings: Rc<RefCell<Settings>>) -> RulesDialog {
         let dpi = win32_ui::dpi_for(win);
-        let font = Font::new(dpi, "Segoe UI", FONT_PT);
+        let font = Font::new(dpi);
         // Created in Tab order.
         let combo = ComboBox::create(win, ID_COMBO);
         combo.add_item("Window");
@@ -65,10 +64,9 @@ impl RulesDialog {
         let auto_btn = Button::create(win, ID_TOGGLE_AUTO, "Toggle Auto-Unhide");
         let remove_btn = Button::create(win, ID_REMOVE, "Remove");
         let close_btn = Button::create(win, ID_CLOSE, "Close");
-        list.insert_column(0, "Enabled", scale(dpi, 86));
-        list.insert_column(1, "Target", scale(dpi, 90));
-        list.insert_column(2, "Auto-unhide", scale(dpi, 110));
-        list.insert_column(3, "Pattern", scale(dpi, 300));
+        for (i, &(name, w)) in COLS.iter().enumerate() {
+            list.insert_column(i as i32, name, scale(dpi, w));
+        }
         let info = Label::create(win, "Enter a regex, pick a target, then Add.");
 
         if settings.borrow().hide_self {
@@ -89,47 +87,20 @@ impl RulesDialog {
             settings,
             font,
             dpi,
-            dark,
         };
-        for w in dlg.children() {
-            w.set_font(&dlg.font);
-        }
+        win.set_font(&dlg.font);
         dlg.pattern.configure(dpi, PATTERN_CUE);
-        dlg.apply_theme();
         dlg.populate();
-        dlg.layout();
         dlg
     }
 
     fn set_dpi(&mut self, dpi: i32) {
         self.dpi = dpi;
-        let font = Font::new(dpi, "Segoe UI", FONT_PT);
-        for w in self.children() {
-            w.set_font(&font);
-        }
+        let font = Font::new(dpi);
+        self.win.set_font(&font);
         self.font = font;
         self.pattern.configure(dpi, PATTERN_CUE);
         self.layout();
-    }
-
-    fn children(&self) -> Vec<Wnd> {
-        vec![
-            self.combo.wnd(),
-            self.pattern.wnd(),
-            self.add_btn.wnd(),
-            self.chk_auto.wnd(),
-            self.toggle_btn.wnd(),
-            self.auto_btn.wnd(),
-            self.remove_btn.wnd(),
-            self.close_btn.wnd(),
-            self.list.wnd(),
-            self.info.wnd(),
-        ]
-    }
-
-    fn apply_theme(&self) {
-        self.win.apply_theme(self.dark);
-        self.list.apply_theme(self.theme());
     }
 
     fn layout(&self) {
@@ -172,12 +143,13 @@ impl RulesDialog {
         if cw <= 0 {
             return;
         }
-        self.list.set_column_width(0, scale(self.dpi, 86));
-        self.list.set_column_width(1, scale(self.dpi, 90));
-        self.list.set_column_width(2, scale(self.dpi, 110));
-        let fixed = scale(self.dpi, 86 + 90 + 110);
-        let pat_w = (cw - fixed).max(scale(self.dpi, 160));
-        self.list.set_column_width(3, pat_w);
+        let mut rest = cw;
+        for (i, &(_, w)) in COLS.iter().enumerate() {
+            let w = scale(self.dpi, w);
+            let last = i + 1 == COLS.len();
+            self.list.set_column_width(i as i32, if last { rest.max(w) } else { w });
+            rest -= w;
+        }
     }
 
     fn populate(&self) {
@@ -236,8 +208,8 @@ impl RulesDialog {
                 return;
             }
             rule.auto_unhide = !rule.auto_unhide;
+            s.save();
         }
-        self.settings.borrow().save();
         self.populate();
         self.list.set_selection(i, true, true);
     }
@@ -252,53 +224,44 @@ impl RulesDialog {
             self.info.set_text(&format!("Invalid regex: {e}").replace('\n', " "));
             return;
         }
-        self.settings
-            .borrow_mut()
-            .rules
-            .push(AutoHideRule::new(self.target(), pat, self.chk_auto.is_checked()));
-        self.settings.borrow().save();
+        let rule = AutoHideRule::new(self.target(), pat, self.chk_auto.is_checked());
+        {
+            let mut s = self.settings.borrow_mut();
+            s.rules.push(rule);
+            s.save();
+        }
         self.pattern.set_text("");
         self.populate();
         self.info.set_text("Rule added.");
     }
 
     fn on_toggle(&self) {
-        if let Some(i) = self.selected() {
-            {
-                let mut s = self.settings.borrow_mut();
-                if let Some(rule) = s.rules.get_mut(i) {
-                    rule.enabled = !rule.enabled;
-                }
-            }
-            self.settings.borrow().save();
-            self.populate();
+        let Some(i) = self.selected() else { return };
+        {
+            let mut s = self.settings.borrow_mut();
+            let Some(rule) = s.rules.get_mut(i) else { return };
+            rule.enabled = !rule.enabled;
+            s.save();
         }
+        self.populate();
     }
 
     fn on_remove(&self) {
-        if let Some(i) = self.selected() {
-            {
-                let mut s = self.settings.borrow_mut();
-                if i < s.rules.len() {
-                    s.rules.remove(i);
-                }
+        let Some(i) = self.selected() else { return };
+        {
+            let mut s = self.settings.borrow_mut();
+            if i >= s.rules.len() {
+                return;
             }
-            self.settings.borrow().save();
-            self.populate();
-            self.info.set_text("Rule removed.");
+            s.rules.remove(i);
+            s.save();
         }
+        self.populate();
+        self.info.set_text("Rule removed.");
     }
 }
 
 impl Handler for RulesDialog {
-    fn theme(&self) -> Theme {
-        win32_ui::make_theme(self.dark)
-    }
-
-    fn quits_app_on_close(&self) -> bool {
-        false
-    }
-
     fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Resize => self.layout(),
@@ -307,11 +270,7 @@ impl Handler for RulesDialog {
             Event::Command(ID_TOGGLE) => self.on_toggle(),
             Event::Command(ID_TOGGLE_AUTO) => self.on_toggle_auto(),
             Event::Command(ID_REMOVE) => self.on_remove(),
-            Event::Command(ID_CLOSE) => self.win.destroy(),
-            Event::ThemeChanged => {
-                self.dark = theme::system_is_dark();
-                self.apply_theme();
-            }
+            Event::Command(ID_CLOSE) => self.win.close(),
             Event::DpiChanged(dpi) => self.set_dpi(dpi),
             _ => {}
         }
@@ -319,7 +278,7 @@ impl Handler for RulesDialog {
 }
 
 /// Open the modeless rules editor owned by `owner`.
-pub fn open(owner: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> Wnd {
+pub fn open(owner: Wnd, settings: Rc<RefCell<Settings>>) -> WinResult<Wnd> {
     let cfg = WindowCfg {
         class_name: "WinAffinRulesWindow",
         title: "Auto-Hide Rules",
@@ -327,5 +286,5 @@ pub fn open(owner: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> Wnd {
         height: 450,
         owner: Some(owner),
     };
-    win32_ui::spawn(cfg, move |hwnd| RulesDialog::new(hwnd, settings, dark))
+    win32_ui::spawn(cfg, move |hwnd| RulesDialog::new(hwnd, settings))
 }

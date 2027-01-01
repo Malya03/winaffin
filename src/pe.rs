@@ -14,11 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HANDLE, HMODULE, MAX_PATH};
-use windows_sys::Win32::System::ProcessStatus::{EnumProcessModulesEx, GetModuleBaseNameW};
+use windows_sys::Win32::System::ProcessStatus::{
+    EnumProcessModulesEx, GetModuleBaseNameW, LIST_MODULES_32BIT, LIST_MODULES_64BIT,
+};
 use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
-use crate::ffi::{from_wide, WinError, WinResult, LIST_MODULES_32BIT, LIST_MODULES_64BIT};
+use crate::ffi::{eq_wide, WinError, WinResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetArch {
@@ -74,7 +76,7 @@ pub fn module_base(proc: HANDLE, arch: TargetArch, name: &str) -> Option<usize> 
     let mut buf = [0u16; MAX_PATH as usize];
     for &m in &modules[..count] {
         let n = unsafe { GetModuleBaseNameW(proc, m, buf.as_mut_ptr(), buf.len() as u32) };
-        if n != 0 && from_wide(&buf[..n as usize]).eq_ignore_ascii_case(name) {
+        if n != 0 && eq_wide(&buf[..n as usize], name) {
             return Some(m as usize);
         }
     }
@@ -228,8 +230,8 @@ mod tests {
     #[test]
     fn export_rva_matches_loader() {
         for (dll, func, name) in [
-            ("user32.dll", "SetWindowDisplayAffinity", &b"SetWindowDisplayAffinity\0"[..]),
-            ("kernel32.dll", "LoadLibraryW", &b"LoadLibraryW\0"[..]),
+            ("user32.dll", "SetWindowDisplayAffinity", c"SetWindowDisplayAffinity"),
+            ("kernel32.dll", "LoadLibraryW", c"LoadLibraryW"),
         ] {
             let base = load_library(dll).unwrap();
             let rva = export_rva(TargetArch::X64, dll, func).unwrap();

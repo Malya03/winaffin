@@ -1,4 +1,5 @@
-//! Settings window: the global hotkey and the hidden-row colors, 100% safe Rust.
+//! Settings window: the global hotkey with its feedback and the colors, 100% safe
+//! Rust.
 #![deny(unsafe_code)]
 
 use std::cell::RefCell;
@@ -10,8 +11,8 @@ use crate::ffi::WinResult;
 use crate::settings::{Color, Hotkey, HotkeyFeedback, Settings};
 use crate::theme;
 use crate::win32_ui::{
-    self, Button, ComboBox, Edit, Event, Font, Handler, HotkeyBox, Label, Swatch, Theme, Wnd, WindowCfg,
-    CTRL_H, FONT_PT, GAP, MARGIN,
+    self, scale, Button, ComboBox, Edit, Event, Font, Handler, HotkeyBox, Label, Swatch, Wnd,
+    WindowCfg, CTRL_H, GAP, MARGIN,
 };
 
 // Enter and Esc arrive as IDOK (1) and IDCANCEL (2).
@@ -28,17 +29,37 @@ const ID_PICK: u16 = 320; // + row
 
 const HOTKEY_TOGGLE: i32 = 1;
 
-/// (dark theme, label) of each color row.
-const ROWS: [(bool, &str); 4] = [
-    (true, "Hidden (external)"),
-    (true, "Hidden (current session)"),
-    (false, "Hidden (external)"),
-    (false, "Hidden (current session)"),
+/// The colors: a heading and its two rows, in the order of default_colors() and
+/// color_settings().
+const COLORS: [(&str, [&str; 2]); 3] = [
+    ("Row colors in the dark theme:", ["Hidden (external)", "Hidden (current session)"]),
+    ("Row colors in the light theme:", ["Hidden (external)", "Hidden (current session)"]),
+    ("Notification colors:", ["Hidden from capture", "Visible in capture"]),
 ];
+const NROWS: usize = 2 * COLORS.len();
 const HINT: &str = "Click the shortcut to change it. Colors are #RRGGBB.";
 
-fn scale(dpi: i32, v: i32) -> i32 {
-    v * dpi / 96
+fn default_colors() -> [u32; NROWS] {
+    let (dark, light) = (theme::palette(true), theme::palette(false));
+    [
+        dark.hidden_bg,
+        dark.session_bg,
+        light.hidden_bg,
+        light.session_bg,
+        theme::NOTIFY_HIDDEN,
+        theme::NOTIFY_VISIBLE,
+    ]
+}
+
+fn color_settings(s: &mut Settings) -> [&mut Option<Color>; NROWS] {
+    [
+        &mut s.dark_row_colors.hidden,
+        &mut s.dark_row_colors.session,
+        &mut s.light_row_colors.hidden,
+        &mut s.light_row_colors.session,
+        &mut s.notification_hidden_color,
+        &mut s.notification_visible_color,
+    ]
 }
 
 fn hotkey_text(h: Option<Hotkey>) -> String {
@@ -63,9 +84,16 @@ pub fn try_hotkey(main: Wnd, hotkey: Option<Hotkey>) -> Result<(), String> {
     })
 }
 
-fn default_color(row: usize) -> u32 {
-    let p = theme::palette(ROWS[row].0);
-    if row % 2 == 0 { p.hidden_bg } else { p.session_bg }
+/// Colors of hidden rows, for Wnd::set_row_tints.
+pub fn row_tints(s: &Settings) -> [u32; 4] {
+    let [dark_hidden, dark_session, light_hidden, light_session, ..] = default_colors();
+    let (dark, light) = (s.dark_row_colors, s.light_row_colors);
+    [
+        dark.hidden.map_or(dark_hidden, |c| c.0),
+        dark.session.map_or(dark_session, |c| c.0),
+        light.hidden.map_or(light_hidden, |c| c.0),
+        light.session.map_or(light_session, |c| c.0),
+    ]
 }
 
 struct ColorRow {
@@ -90,9 +118,8 @@ struct SettingsDialog {
     hotkey_clear: Button,
     feedback_label: Label,
     feedback: ComboBox,
-    dark_label: Label,
-    light_label: Label,
-    rows: [ColorRow; 4],
+    headings: [Label; COLORS.len()],
+    rows: [ColorRow; NROWS],
     colors_default: Button,
     info: Label,
     save_btn: Button,
@@ -105,19 +132,13 @@ struct SettingsDialog {
     capturing: bool,
     font: Font,
     dpi: i32,
-    dark: bool,
 }
 
 impl SettingsDialog {
-    fn new(win: Wnd, main: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> SettingsDialog {
+    fn new(win: Wnd, main: Wnd, settings: Rc<RefCell<Settings>>) -> SettingsDialog {
         let dpi = win32_ui::dpi_for(win);
-        let s = settings.borrow();
-        let custom = [
-            s.dark_row_colors.hidden,
-            s.dark_row_colors.session,
-            s.light_row_colors.hidden,
-            s.light_row_colors.session,
-        ];
+        let mut s = settings.borrow_mut();
+        let custom = color_settings(&mut s).map(|c| *c);
         let (hotkey, shown) = (s.hotkey, s.hotkey_feedback);
         if s.hide_self {
             win32_ui::set_self_affinity(win, true);
@@ -138,12 +159,12 @@ impl SettingsDialog {
                 feedback.select(i);
             }
         }
-        let dark_label = Label::create(win, "Row colors in the dark theme:");
-        let light_label = Label::create(win, "Row colors in the light theme:");
+        let headings = COLORS.map(|(heading, _)| Label::create(win, heading));
+        let defaults = default_colors();
         let rows = std::array::from_fn(|i| {
-            let color = custom[i].unwrap_or(Color(default_color(i)));
+            let color = custom[i].unwrap_or(Color(defaults[i]));
             let row = ColorRow {
-                label: Label::create(win, ROWS[i].1),
+                label: Label::create(win, COLORS[i / 2].1[i % 2]),
                 swatch: Swatch::create(win),
                 edit: Edit::create(win, ID_EDIT + i as u16),
                 pick: Button::create(win, ID_PICK + i as u16, "Pick..."),
@@ -161,8 +182,7 @@ impl SettingsDialog {
             hotkey_clear,
             feedback_label,
             feedback,
-            dark_label,
-            light_label,
+            headings,
             rows,
             colors_default: Button::create(win, ID_COLORS_DEFAULT, "Reset Defaults"),
             info: Label::create(win, HINT),
@@ -172,51 +192,18 @@ impl SettingsDialog {
             settings,
             hotkey,
             capturing: false,
-            font: Font::new(dpi, "Segoe UI", FONT_PT),
+            font: Font::new(dpi),
             dpi,
-            dark,
         };
-        for w in dlg.children() {
-            w.set_font(&dlg.font);
-        }
+        win.set_font(&dlg.font);
         dlg.show_hotkey();
-        dlg.apply_theme();
-        dlg.layout();
         dlg
-    }
-
-    fn children(&self) -> Vec<Wnd> {
-        let mut v = vec![
-            self.hotkey_label.wnd(),
-            self.hotkey_box.wnd(),
-            self.hotkey_default.wnd(),
-            self.hotkey_clear.wnd(),
-            self.feedback_label.wnd(),
-            self.feedback.wnd(),
-            self.dark_label.wnd(),
-            self.light_label.wnd(),
-            self.colors_default.wnd(),
-            self.info.wnd(),
-            self.save_btn.wnd(),
-            self.apply_btn.wnd(),
-            self.cancel_btn.wnd(),
-        ];
-        for r in &self.rows {
-            v.extend([r.label.wnd(), r.swatch.wnd(), r.edit.wnd(), r.pick.wnd()]);
-        }
-        v
-    }
-
-    fn apply_theme(&self) {
-        self.win.apply_theme(self.dark);
     }
 
     fn set_dpi(&mut self, dpi: i32) {
         self.dpi = dpi;
-        let font = Font::new(dpi, "Segoe UI", FONT_PT);
-        for w in self.children() {
-            w.set_font(&font);
-        }
+        let font = Font::new(dpi);
+        self.win.set_font(&font);
         self.font = font;
         self.layout();
     }
@@ -248,9 +235,8 @@ impl SettingsDialog {
         let pick_w = button_w(self.rows[0].pick);
         let edit_w = px(70);
         for (i, r) in self.rows.iter().enumerate() {
-            if i % 2 == 0 {
-                let heading = if ROWS[i].0 { self.dark_label } else { self.light_label };
-                heading.wnd().move_to(m, y, w - 2 * m, row_h);
+            if i.is_multiple_of(2) {
+                self.headings[i / 2].wnd().move_to(m, y, w - 2 * m, row_h);
                 y += row_h;
             }
             let mut x = w - m - pick_w;
@@ -302,13 +288,14 @@ impl SettingsDialog {
     /// Check everything, then switch to it and save. The message on failure is
     /// for the user; nothing has changed then.
     fn apply(&mut self) -> Result<(), String> {
-        let mut custom = [None; 4];
+        let defaults = default_colors();
+        let mut custom = [None; NROWS];
         for (i, r) in self.rows.iter().enumerate() {
             let Some(color) = r.color() else {
-                let theme = if ROWS[i].0 { "dark" } else { "light" };
-                return Err(format!("{} in the {theme} theme: use #RRGGBB", ROWS[i].1));
+                let (heading, labels) = COLORS[i / 2];
+                return Err(format!("{heading} {} must be #RRGGBB.", labels[i % 2]));
             };
-            custom[i] = (color.0 != default_color(i)).then_some(color);
+            custom[i] = (color.0 != defaults[i]).then_some(color);
         }
         let old = self.settings.borrow().hotkey;
         if let Err(e) = try_hotkey(self.main, self.hotkey) {
@@ -320,11 +307,11 @@ impl SettingsDialog {
         let mut s = self.settings.borrow_mut();
         s.hotkey = self.hotkey;
         s.hotkey_feedback = HotkeyFeedback::ALL[self.feedback.selected()].0;
-        [s.dark_row_colors.hidden, s.dark_row_colors.session] = [custom[0], custom[1]];
-        [s.light_row_colors.hidden, s.light_row_colors.session] = [custom[2], custom[3]];
+        for (setting, color) in color_settings(&mut s).into_iter().zip(custom) {
+            *setting = color;
+        }
         s.save();
-        drop(s);
-        self.main.redraw_all();
+        self.main.set_row_tints(row_tints(&s));
         Ok(())
     }
 
@@ -333,15 +320,15 @@ impl SettingsDialog {
             ID_SAVE | ID_APPLY => {
                 let result = self.apply();
                 if result.is_ok() && id == ID_SAVE {
-                    self.win.destroy();
-                    return; // self is gone
+                    self.win.close();
+                    return;
                 }
                 self.info.set_text(match &result {
                     Ok(()) => "Settings applied.",
                     Err(e) => e,
                 });
             }
-            ID_CANCEL => self.win.destroy(),
+            ID_CANCEL => self.win.close(),
             ID_HOTKEY => {
                 self.capturing = true;
                 let _ = set_hotkey(self.main, None);
@@ -353,8 +340,8 @@ impl SettingsDialog {
                 self.show_hotkey();
             }
             ID_COLORS_DEFAULT => {
-                for (i, r) in self.rows.iter().enumerate() {
-                    r.edit.set_text(&Color(default_color(i)).to_string());
+                for (r, color) in self.rows.iter().zip(default_colors()) {
+                    r.edit.set_text(&Color(color).to_string());
                 }
             }
             _ => {
@@ -363,11 +350,9 @@ impl SettingsDialog {
                         self.rows.iter().filter_map(|r| r.color()).map(|c| c.0).collect();
                     let edit = r.edit;
                     let initial = r.color().map_or(0, |c| c.0);
-                    // Closing winaffin meanwhile frees self: only the copied handle
-                    // may be used after this.
-                    if let Some(c) = win32_ui::pick_color(self.win, initial, &current) {
+                    win32_ui::pick_color(self.win, initial, &current, move |c| {
                         edit.set_text(&Color(c).to_string());
-                    }
+                    });
                 } else if let Some(r) = id.checked_sub(ID_EDIT).and_then(|i| self.rows.get(i as usize))
                     && let Some(c) = r.color()
                 {
@@ -379,23 +364,11 @@ impl SettingsDialog {
 }
 
 impl Handler for SettingsDialog {
-    fn theme(&self) -> Theme {
-        win32_ui::make_theme(self.dark)
-    }
-
-    fn quits_app_on_close(&self) -> bool {
-        false
-    }
-
     fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Resize => self.layout(),
             Event::Command(id) => self.on_command(id),
             Event::Shortcut(keys) => self.on_shortcut(keys),
-            Event::ThemeChanged => {
-                self.dark = theme::system_is_dark();
-                self.apply_theme();
-            }
             Event::DpiChanged(dpi) => self.set_dpi(dpi),
             Event::Destroy => self.end_capture(),
             _ => {}
@@ -404,13 +377,13 @@ impl Handler for SettingsDialog {
 }
 
 /// Open the modeless settings window owned by the main window.
-pub fn open(main: Wnd, settings: Rc<RefCell<Settings>>, dark: bool) -> Wnd {
+pub fn open(main: Wnd, settings: Rc<RefCell<Settings>>) -> WinResult<Wnd> {
     let cfg = WindowCfg {
         class_name: "WinAffinSettingsWindow",
         title: "Settings",
         width: 540,
-        height: 410,
+        height: 493,
         owner: Some(main),
     };
-    win32_ui::spawn(cfg, move |win| SettingsDialog::new(win, main, settings, dark))
+    win32_ui::spawn(cfg, move |win| SettingsDialog::new(win, main, settings))
 }

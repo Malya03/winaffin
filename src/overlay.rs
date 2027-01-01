@@ -25,29 +25,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, GWLP_USERDATA, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
-use crate::ffi::{rgb, wide, WDA_EXCLUDEFROMCAPTURE};
+use crate::ffi::{rgb, wide};
 use crate::theme;
-use crate::win32_ui::{self, Font, Wnd, FONT_PT};
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Outcome {
-    Hidden,
-    Visible,
-    Failed,
-}
-
-impl Outcome {
-    fn accent(self) -> u32 {
-        match self {
-            Outcome::Hidden => rgb(16, 124, 65),
-            Outcome::Visible => rgb(247, 168, 37),
-            Outcome::Failed => rgb(196, 43, 28),
-        }
-    }
-}
+use crate::win32_ui::{self, scale, Font, Wnd};
 
 /// Popups on the screen; dropping this removes them.
 pub struct Overlay(Vec<HWND>);
@@ -87,9 +71,9 @@ const SCREEN_MARGIN: i32 = 16;
 const BORDER: i32 = 3;
 
 impl Overlay {
-    /// A card with the program's name and a colored badge in the bottom right
-    /// corner of the target's monitor.
-    pub fn toast(target: Wnd, outcome: Outcome, name: String, message: String, dark: bool) -> Option<Overlay> {
+    /// A card with the program's name and a badge in the `accent` color, in the
+    /// bottom right corner of the target's monitor.
+    pub fn toast(target: Wnd, accent: u32, name: String, message: String, dark: bool) -> Option<Overlay> {
         let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         let monitor = unsafe { MonitorFromWindow(target.raw(), MONITOR_DEFAULTTONEAREST) };
@@ -101,8 +85,8 @@ impl Overlay {
         let hwnd = overlay.0[0];
         // Its own DPI is the monitor's; the target may not be DPI-aware.
         let dpi = win32_ui::dpi_for(Wnd(hwnd));
-        let px = |v: i32| v * dpi / 96;
-        let font = Font::new(dpi, "Segoe UI", FONT_PT);
+        let px = |v| scale(dpi, v);
+        let font = Font::new(dpi);
         let w = (win32_ui::text_width(&font, &name) + px(2 * PAD))
             .max(win32_ui::text_width(&font, &message) + px(2 * (PAD + BADGE_PAD)))
             .clamp(px(MIN_W), px(MAX_W));
@@ -126,20 +110,20 @@ impl Overlay {
             );
         }
         let toast = Toast { name, message, font, dpi, dark };
-        set_content(hwnd, Content { accent: outcome.accent(), toast: Some(toast) });
+        set_content(hwnd, Content { accent, toast: Some(toast) });
         overlay.show()
     }
 
-    /// Four strips along the inner edges of the target.
-    pub fn border(target: Wnd, outcome: Outcome) -> Option<Overlay> {
+    /// Four strips in the `accent` color along the inner edges of the target.
+    pub fn border(target: Wnd, accent: u32) -> Option<Overlay> {
         let bounds = frame_bounds(target.raw())?;
         let mut overlay = Overlay(Vec::with_capacity(4));
         for _ in 0..4 {
             let hwnd = popup(&bounds, 230)?;
             overlay.0.push(hwnd);
-            set_content(hwnd, Content { accent: outcome.accent(), toast: None });
+            set_content(hwnd, Content { accent, toast: None });
         }
-        let thickness = BORDER * win32_ui::dpi_for(Wnd(overlay.0[0])) / 96;
+        let thickness = scale(win32_ui::dpi_for(Wnd(overlay.0[0])), BORDER);
         for (&hwnd, rc) in overlay.0.iter().zip(strips(&bounds, thickness)) {
             let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
             unsafe {
@@ -261,21 +245,21 @@ fn paint(hwnd: HWND, ps: &PAINTSTRUCT, content: &Content) {
         win32_ui::fill(ps.hdc, &rc, content.accent);
         return;
     };
-    let px = |v: i32| v * toast.dpi / 96;
+    let px = |v| scale(toast.dpi, v);
     let palette = theme::palette(toast.dark);
     let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
     win32_ui::fill(ps.hdc, &rc, palette.ctrl_bg);
-    win32_ui::frame(ps.hdc, &rc, palette.btn_border);
+    win32_ui::frame(ps.hdc, &rc, palette.border);
 
     let pad = px(PAD);
     let name = RECT { left: pad, top: pad, right: right - pad, bottom: pad + px(LINE_H) };
-    win32_ui::draw_text(ps.hdc, &toast.name, &name, palette.text, flags, toast.font.0);
+    win32_ui::draw_text(ps.hdc, &toast.name, &name, palette.text, flags, &toast.font);
 
     let badge = RECT { top: name.bottom + px(BADGE_GAP), bottom: bottom - pad, ..name };
     win32_ui::fill(ps.hdc, &badge, content.accent);
     let text = RECT { left: badge.left + px(BADGE_PAD), right: badge.right - px(BADGE_PAD), ..badge };
     let color = theme::readable_text(content.accent, rgb(255, 255, 255));
-    win32_ui::draw_text(ps.hdc, &toast.message, &text, color, flags, toast.font.0);
+    win32_ui::draw_text(ps.hdc, &toast.message, &text, color, flags, &toast.font);
 }
 
 #[cfg(test)]

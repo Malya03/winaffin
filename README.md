@@ -31,8 +31,8 @@ result is a single self-contained `.exe`.
 - **Hotkey feedback** — a small toast or a border around the window shows what the hotkey did. Both
   are themselves excluded from capture, and can be turned off.
 - **Context menu** in the window list with Hide, Unhide and Hide Process.
-- **Settings window** to change or disable the hotkey, choose its feedback and pick the row
-  highlight colors for the dark and the light theme.
+- **Settings window** to change or disable the hotkey, choose its feedback and pick the
+  notification colors and the row highlight colors for the dark and the light theme.
 - **System tray** — minimize to the notification area and restore from it.
 - **Automatic Light/Dark theme sync** — follows the Windows app theme live
   (`WM_SETTINGCHANGE` / `SetWindowTheme`).

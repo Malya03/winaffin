@@ -1,17 +1,18 @@
 //! Safe, themed Win32 widget toolkit for winaffin.
 //!
 //! Together with overlay.rs this is the ONLY UI module allowed to use `unsafe`.
-//! It owns the window
-//! class, the single generic `wnd_proc` bridge, every control, the custom
-//! painting where no native control fits (list rows and header, color swatches,
-//! status strip, dark checkbox labels), the tray icon and menus. Application
-//! logic (ui.rs, rules_ui.rs) talks to it purely through safe handles, the
+//! It owns the window class, the single generic `wnd_proc` bridge, every control,
+//! the light/dark theme of each window, the custom painting where no native
+//! control fits (list rows and header, color swatches, status strip, dark
+//! checkbox labels), the tray icon and menus. Application logic (ui.rs,
+//! rules_ui.rs, settings_ui.rs) talks to it purely through safe handles, the
 //! `Handler` trait and the `Event` enum, so those modules compile under
 //! `#![deny(unsafe_code)]`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use windows_sys::core::PCWSTR;
@@ -22,31 +23,31 @@ use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect, FrameRect,
     GetDC, GetStockObject, GetTextExtentPoint32W, InvalidateRect, Polygon, RedrawWindow, ReleaseDC,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow, DEFAULT_CHARSET, DT_CALCRECT,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT,
-    NULL_PEN, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DC_BRUSH,
+    FW_NORMAL, HBRUSH, HDC, HFONT, NULL_PEN, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    SetDCBrushColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::SystemServices::{
     SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, GetComboBoxInfo, GetThemePartSize, ImageList_Create,
     ImageList_Destroy, ImageList_Draw, ImageList_GetIconSize, ImageList_ReplaceIcon,
     SetWindowTheme, BP_CHECKBOX, BST_CHECKED, BST_HOT, CBS_CHECKEDNORMAL, CBS_UNCHECKEDNORMAL,
     CDDS_ITEMPREPAINT, CDDS_POSTPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDRF_DODEFAULT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, CDRF_SKIPDEFAULT, COMBOBOXINFO, DRAWITEMSTRUCT,
+    EM_SETCUEBANNER, EM_SETMARGINS,
     HDITEMW, HDI_TEXT, HDM_GETITEMCOUNT, HDM_GETITEMRECT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32, ILC_MASK,
     ILD_TRANSPARENT, I_IMAGENONE, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE,
-    LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED,
+    LVIF_PARAM, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_FOCUSED, LVIS_SELECTED,
     LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETHEADER,
     LVM_GETIMAGELIST, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETITEMTEXTW,
     LVM_GETITEMW, LVM_GETNEXTITEM, LVM_GETSUBITEMRECT, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
     LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
     LVM_SETITEMSTATE, LVM_SETITEMW, LVNI_FOCUSED, LVNI_SELECTED, LVN_COLUMNCLICK,
-    LVN_ITEMCHANGED, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, NMCUSTOMDRAW, NMHDR,
+    LVN_ITEMCHANGED, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, NMCUSTOMDRAW, NMHDR,
     NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, NM_RCLICK, TS_DRAW,
 };
 use windows_sys::Win32::UI::HiDpi::{
@@ -59,13 +60,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows_sys::Win32::UI::Shell::{
-    DefSubclassProc, GetWindowSubclass, SetWindowSubclass, SHGetFileInfoW, Shell_NotifyIconW,
+    DefSubclassProc, SetWindowSubclass, SHGetFileInfoW, Shell_NotifyIconW,
     ShellExecuteW, NIF_ICON, NIF_MESSAGE,
     NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetAncestor, GetClassNameW, GetClientRect,
+    DispatchMessageW, GetAncestor, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetNextDlgTabItem, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, IsDialogMessageW, IsIconic, IsWindow, KillTimer, LoadCursorW,
     LoadImageW, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
@@ -74,7 +75,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETSTATE, BM_SETCHECK, BN_CLICKED, BST_FOCUS, BST_PUSHED, BS_AUTOCHECKBOX,
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_GETITEMHEIGHT, CB_SETCURSEL, CB_SETITEMHEIGHT, CBS_DROPDOWNLIST,
-    CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT,
+    CW_USEDEFAULT, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, ES_AUTOHSCROLL, GA_ROOT,
     GCLP_HBRBACKGROUND,
     GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
     MB_ICONERROR, MB_OK, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXICON, SM_CXSMICON, SW_HIDE,
@@ -83,28 +84,32 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
     WM_HOTKEY, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE,
     WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    CBN_SELCHANGE, DC_HASDEFID, DLGC_WANTALLKEYS, DM_GETDEFID, GW_CHILD, GW_HWNDNEXT, PostMessageW,
+    CBN_SELCHANGE, DC_HASDEFID, DLGC_WANTALLKEYS, DM_GETDEFID, GW_CHILD, GW_HWNDNEXT, GW_OWNER, GetWindowLongW, PostMessageW, SetWindowLongW, WM_CLOSE,
     UISF_HIDEFOCUS, UIS_INITIALIZE, WA_INACTIVE, WM_ACTIVATE, WM_CHANGEUISTATE, WM_QUERYUISTATE,
-    WM_SETFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
     WS_EX_CLIENTEDGE, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::ffi::{
-    from_wide, wide, OwnedHandle, WinError, WinResult, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-};
-use crate::theme;
+use crate::ffi::{eq_wide, from_wide, image_path, is_class, wide, OwnedHandle, WinError, WinResult};
+use crate::theme::{self, Palette};
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// Posted by a HotkeyBox: wparam = key (0 if cancelled), lparam = MOD_* flags.
 const WM_SHORTCUT: u32 = WM_APP + 2;
+/// Posted by run_later.
+const WM_TASK: u32 = WM_APP + 3;
 const TRAY_UID: u32 = 1;
 const SUBCLASS_ID: usize = 1;
 
 // Extra bytes of our window class.
 const EXTRA_FOCUS: i32 = 0; // the control to focus when the window is activated
 const EXTRA_DEFAULT: i32 = 8; // id of the default button, 0 if none
-const EXTRA_BYTES: i32 = 16;
+// What painting needs. It lives here, not in the handler: painting can happen in
+// the middle of an event, and the list and header subclasses know no handler.
+const EXTRA_DARK: i32 = 16; // whether the window has the dark look
+const EXTRA_TINTS: i32 = 24; // four COLORREFs, see set_row_tints
+const EXTRA_BYTES: i32 = 40;
 
 // Tags stored in a control's GWLP_USERDATA.
 const TAG_CHECKBOX: isize = 0b001;
@@ -114,7 +119,7 @@ const TAG_SWATCH: isize = 0b100;
 const SWATCH_SHIFT: u32 = 8;
 
 // Standard Windows dialog metrics for Segoe UI 9pt, in 96-DPI pixels.
-pub const FONT_PT: i32 = 9;
+const FONT_PT: i32 = 9;
 pub const MARGIN: i32 = 11;
 pub const GAP: i32 = 7;
 /// Height of a button, an edit and a closed ComboBox.
@@ -123,11 +128,10 @@ pub const CHECK_H: i32 = 17;
 const BUTTON_MIN_W: i32 = 75;
 const BUTTON_PAD: i32 = 24;
 
-// Edit control messages (not re-exported by windows-sys in a stable path).
-const EM_SETMARGINS: u32 = 0x00D3;
-const EM_SETCUEBANNER: u32 = 0x1501;
-const EC_LEFTMARGIN: usize = 0x0001;
-const EC_RIGHTMARGIN: usize = 0x0002;
+/// Convert 96-DPI pixels to `dpi`.
+pub fn scale(dpi: i32, v: i32) -> i32 {
+    v * dpi / 96
+}
 
 // --- shared helpers (unsafe confined here) ---
 
@@ -147,7 +151,8 @@ fn app_icon(dpi: i32, metric: SYSTEM_METRICS_INDEX) -> HICON {
     })
 }
 
-/// Process-lifetime cached solid brush for a color (bounded by palette size).
+/// Process-lifetime cached solid brush, for the few theme backgrounds that Windows
+/// wants a brush for. Painting uses fill(), which creates none.
 fn brush_for(color: u32) -> HBRUSH {
     BRUSHES.with(|b| {
         let mut m = b.borrow_mut();
@@ -178,10 +183,10 @@ pub fn with_wide_str<R>(s: &str, f: impl FnOnce(*const u16) -> R) -> R {
     f(buf.as_ptr())
 }
 
-fn get_class(hwnd: HWND) -> String {
-    let mut buf = [0u16; 32];
-    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    from_wide(&buf[..n.max(0) as usize])
+/// The text of a window in `buf`, cut to its size.
+fn read_text(hwnd: HWND, buf: &mut [u16]) -> &[u16] {
+    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    &buf[..n.max(0) as usize]
 }
 
 fn ud(hwnd: HWND) -> isize {
@@ -189,23 +194,6 @@ fn ud(hwnd: HWND) -> isize {
 }
 fn set_ud(hwnd: HWND, v: isize) {
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, v) };
-}
-
-// --- theme ---
-
-#[derive(Clone, Copy)]
-pub struct Theme {
-    pub dark: bool,
-    pub bg: u32,
-    pub ctrl_bg: u32,
-    pub text: u32,
-    pub border: u32,
-    pub btn_face: u32,
-    pub btn_border: u32,
-    pub sel_bg: u32,
-    pub sel_text: u32,
-    pub hidden_bg: u32,
-    pub session_bg: u32,
 }
 
 // --- events / handler ---
@@ -222,7 +210,6 @@ pub enum Event {
     Shortcut(Option<(u32, u32)>),
     TrayLeft,
     TrayRight,
-    ThemeChanged,
     DpiChanged(i32),
     TaskbarCreated,
     Destroy,
@@ -230,36 +217,40 @@ pub enum Event {
 
 pub trait Handler: 'static {
     fn on_event(&mut self, ev: Event);
-    fn theme(&self) -> Theme;
-    /// Background and text of an unselected list row.
-    fn row_colors(&self, _row: usize) -> (u32, u32) {
-        let theme = self.theme();
-        (theme.ctrl_bg, theme.text)
-    }
-    fn quits_app_on_close(&self) -> bool {
-        true
-    }
 }
 
-/// Build a toolkit Theme from the app palette for a light/dark mode.
-pub fn make_theme(dark: bool) -> Theme {
-    let p = crate::theme::palette(dark);
-    Theme {
-        dark,
-        bg: p.bg,
-        ctrl_bg: p.ctrl_bg,
-        text: p.text,
-        border: p.btn_border,
-        btn_face: p.btn_face,
-        btn_border: p.btn_border,
-        sel_bg: p.sel_bg,
-        sel_text: p.sel_text,
-        hidden_bg: p.hidden_bg,
-        session_bg: p.session_bg,
+/// What GWLP_USERDATA points to: the handler and the events waiting for it.
+struct Window<H> {
+    handler: RefCell<H>,
+    deferred: RefCell<VecDeque<Event>>,
+}
+
+impl<H: Handler> Window<H> {
+    fn new(handler: H) -> Self {
+        Window { handler: RefCell::new(handler), deferred: RefCell::default() }
+    }
+
+    /// Pass an event to the handler. Many Win32 calls send messages before they
+    /// return, so an event can arrive while the handler is busy with another one:
+    /// it waits until that one is done. A timer does not, it ticks again anyway.
+    fn dispatch(&self, ev: Event) {
+        let Ok(mut handler) = self.handler.try_borrow_mut() else {
+            if !matches!(ev, Event::Timer(_)) {
+                self.deferred.borrow_mut().push_back(ev);
+            }
+            return;
+        };
+        let mut next = Some(ev);
+        while let Some(ev) = next {
+            handler.on_event(ev);
+            next = self.deferred.borrow_mut().pop_front();
+        }
     }
 }
 
 // --- window handle ---
+
+const LIST_CLASS: &str = "SysListView32";
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -279,12 +270,14 @@ impl Wnd {
         let n = unsafe { GetWindowTextW(self.0, buf.as_mut_ptr(), buf.len() as i32) };
         from_wide(&buf[..n.max(0) as usize])
     }
-    /// No-op when the text is already `s`, so periodic updates don't repaint.
-    pub fn set_text(self, s: &str) {
-        if self.text() == s {
-            return;
+    /// No-op, returning false, when the text is already `s`, so periodic updates
+    /// don't repaint.
+    pub fn set_text(self, s: &str) -> bool {
+        let changed = self.text() != s;
+        if changed {
+            with_wide_str(s, |p| unsafe { SetWindowTextW(self.0, p) });
         }
-        with_wide_str(s, |p| unsafe { SetWindowTextW(self.0, p) });
+        changed
     }
     pub fn move_to(self, x: i32, y: i32, w: i32, h: i32) {
         unsafe { MoveWindow(self.0, x, y, w.max(0), h.max(0), 1) };
@@ -296,7 +289,7 @@ impl Wnd {
         unsafe { InvalidateRect(self.0, null(), 1) };
     }
     /// Repaint the window and all its controls.
-    pub fn redraw_all(self) {
+    fn redraw_all(self) {
         unsafe {
             RedrawWindow(self.0, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN)
         };
@@ -304,8 +297,9 @@ impl Wnd {
     pub fn enable(self, on: bool) {
         unsafe { EnableWindow(self.0, on as _) };
     }
-    pub fn destroy(self) {
-        unsafe { DestroyWindow(self.0) };
+    /// Close the window once the current event is done.
+    pub fn close(self) {
+        unsafe { PostMessageW(self.0, WM_CLOSE, 0, 0) };
     }
     pub fn focus(self) {
         unsafe {
@@ -317,8 +311,18 @@ impl Wnd {
     pub fn is_alive(self) -> bool {
         unsafe { IsWindow(self.0) != 0 }
     }
+    fn children(self) -> impl Iterator<Item = Wnd> {
+        let next = |hwnd, cmd| {
+            let h = unsafe { GetWindow(hwnd, cmd) };
+            (!h.is_null()).then_some(Wnd(h))
+        };
+        std::iter::successors(next(self.0, GW_CHILD), move |w| next(w.0, GW_HWNDNEXT))
+    }
+    /// Set the font of every control in the window.
     pub fn set_font(self, font: &Font) {
-        self.send(WM_SETFONT, font.0 as WPARAM, 1);
+        for child in self.children() {
+            child.send(WM_SETFONT, font.0 as WPARAM, 1);
+        }
     }
     fn set_icons(self, dpi: i32) {
         self.send(WM_SETICON, ICON_BIG as WPARAM, app_icon(dpi, SM_CXICON) as LPARAM);
@@ -349,28 +353,47 @@ impl Wnd {
         unsafe { GetWindowRect(self.0, &mut rc) };
         rc.bottom - rc.top
     }
-    /// Theme a top-level window and its native controls. Lists have more to set:
-    /// see ListView::apply_theme.
-    pub fn apply_theme(self, dark: bool) {
+    /// Whether this window, or the one this control is in, has the dark look.
+    pub fn is_dark(self) -> bool {
+        unsafe { GetWindowLongPtrW(GetAncestor(self.0, GA_ROOT), EXTRA_DARK) != 0 }
+    }
+    fn palette(self) -> &'static Palette {
+        theme::palette(self.is_dark())
+    }
+    /// Set the backgrounds of tinted list rows (see ListView::set_tint): tint 1 and
+    /// 2 in the dark theme, then in the light one.
+    pub fn set_row_tints(self, colors: [u32; 4]) {
+        for (i, color) in (0..).zip(colors) {
+            unsafe { SetWindowLongW(self.0, EXTRA_TINTS + 4 * i, color as i32) };
+        }
+        self.redraw_all();
+    }
+    fn row_tint(self, tint: i32) -> u32 {
+        let i = if self.is_dark() { tint - 1 } else { tint + 1 };
+        unsafe { GetWindowLongW(GetAncestor(self.0, GA_ROOT), EXTRA_TINTS + 4 * i) as u32 }
+    }
+    /// Switch a top-level window and its controls to the light or dark look.
+    fn apply_theme(self, dark: bool) {
+        unsafe { SetWindowLongPtrW(self.0, EXTRA_DARK, dark as isize) };
         theme::apply_window(self.0, dark);
         self.set_class_bg(theme::palette(dark).bg);
-        let mut child = unsafe { GetWindow(self.0, GW_CHILD) };
-        while !child.is_null() {
-            match get_class(child).as_str() {
-                "Button" => theme::set_explorer_theme(child, dark),
-                "Edit" => theme::set_theme(child, dark, "Explorer", "DarkMode_CFD"),
-                "ComboBox" => {
-                    theme::set_theme(child, dark, "CFD", "DarkMode_CFD");
-                    // The drop-down is a separate window with its own scrollbar.
-                    let mut info: COMBOBOXINFO = unsafe { std::mem::zeroed() };
-                    info.cbSize = std::mem::size_of::<COMBOBOXINFO>() as u32;
-                    if unsafe { GetComboBoxInfo(child, &mut info) } != 0 {
-                        theme::set_explorer_theme(info.hwndList, dark);
-                    }
+        for child in self.children() {
+            let hwnd = child.0;
+            if is_class(hwnd, "Button") {
+                theme::set_explorer_theme(hwnd, dark);
+            } else if is_class(hwnd, "Edit") {
+                theme::set_theme(hwnd, dark, "Explorer", "DarkMode_CFD");
+            } else if is_class(hwnd, "ComboBox") {
+                theme::set_theme(hwnd, dark, "CFD", "DarkMode_CFD");
+                // The drop-down is a separate window with its own scrollbar.
+                let mut info: COMBOBOXINFO = unsafe { std::mem::zeroed() };
+                info.cbSize = std::mem::size_of::<COMBOBOXINFO>() as u32;
+                if unsafe { GetComboBoxInfo(hwnd, &mut info) } != 0 {
+                    theme::set_explorer_theme(info.hwndList, dark);
                 }
-                _ => {}
+            } else if is_class(hwnd, LIST_CLASS) {
+                ListView(child).apply_theme(dark);
             }
-            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
         }
         self.redraw_all();
     }
@@ -407,15 +430,16 @@ pub fn text_width(font: &Font, s: &str) -> i32 {
 pub struct Font(pub HFONT);
 
 impl Font {
-    pub fn new(dpi: i32, face: &str, pt: i32) -> Font {
-        let w = wide(face);
+    /// The font of every window.
+    pub fn new(dpi: i32) -> Font {
+        let face = wide("Segoe UI");
         let h = unsafe {
             CreateFontW(
-                -(pt * dpi / 72),
+                -(FONT_PT * dpi / 72),
                 0,
                 0,
                 0,
-                400,
+                FW_NORMAL as i32,
                 0,
                 0,
                 0,
@@ -424,7 +448,7 @@ impl Font {
                 0,
                 0,
                 0,
-                w.as_ptr(),
+                face.as_ptr(),
             )
         };
         Font(h)
@@ -445,7 +469,7 @@ pub struct ImageList(HIMAGELIST);
 
 impl ImageList {
     pub fn new(dpi: i32) -> ImageList {
-        let cy = 16 * dpi / 96;
+        let cy = scale(dpi, 16);
         ImageList(unsafe { ImageList_Create(cy, cy, ILC_COLOR32 | ILC_MASK, 16, 16) })
     }
     /// Extract the small shell icon of a process image; -1 on failure.
@@ -455,11 +479,10 @@ impl ImageList {
         else {
             return -1;
         };
-        let mut path = [0u16; 260];
-        let mut len = path.len() as u32;
-        if unsafe { QueryFullProcessImageNameW(h.get(), 0, path.as_mut_ptr(), &mut len) } == 0 {
+        let mut buf = [0u16; 1024];
+        let Some(path) = image_path(h.get(), &mut buf) else {
             return -1;
-        }
+        };
         let mut sfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
         let r = unsafe {
             SHGetFileInfoW(
@@ -544,7 +567,7 @@ impl Button {
     }
     /// Width for the current label.
     pub fn width(self, font: &Font, dpi: i32) -> i32 {
-        (text_width(font, &self.0.text()) + BUTTON_PAD * dpi / 96).max(BUTTON_MIN_W * dpi / 96)
+        (text_width(font, &self.0.text()) + scale(dpi, BUTTON_PAD)).max(scale(dpi, BUTTON_MIN_W))
     }
 }
 
@@ -568,10 +591,10 @@ impl Edit {
     }
     /// Horizontal padding and a placeholder cue banner (shown until typed into).
     pub fn configure(self, dpi: i32, cue: &str) {
-        let m = (6 * dpi / 96) as u32;
+        let m = scale(dpi, 6) as u32;
         let margins = (m | (m << 16)) as LPARAM;
         self.0
-            .send(EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, margins);
+            .send(EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as WPARAM, margins);
         with_wide_str(cue, |p| self.0.send(EM_SETCUEBANNER, 1, p as LPARAM));
     }
 }
@@ -591,7 +614,7 @@ impl CheckBox {
     }
     /// Width of the box, its label and the focus rectangle.
     pub fn width(self, font: &Font, dpi: i32) -> i32 {
-        text_width(font, &self.0.text()) + 24 * dpi / 96
+        text_width(font, &self.0.text()) + scale(dpi, 24)
     }
 }
 
@@ -642,7 +665,7 @@ impl Label {
 /// A color preview showing sample text the way a list row would.
 impl Swatch {
     pub fn create(parent: Wnd) -> Swatch {
-        Swatch(create(parent, "Static", "Sample", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW as u32, 0))
+        Swatch(create(parent, "Static", "Sample", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0))
     }
     pub fn set_color(self, color: u32) {
         set_ud(self.0 .0, TAG_SWATCH | (color as isize) << SWATCH_SHIFT);
@@ -719,13 +742,12 @@ impl StatusStrip {
             parent,
             "Static",
             "",
-            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW as u32,
+            WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             id,
         ))
     }
     pub fn set_text(self, s: &str) {
-        if self.0.text() != s {
-            self.0.set_text(s);
+        if self.0.set_text(s) {
             self.0.invalidate();
         }
     }
@@ -733,26 +755,13 @@ impl StatusStrip {
 
 // --- list view ---
 
-#[derive(Clone, Copy)]
-pub enum SortOrder {
-    Ascending,
-    Descending,
-}
-
-/// Per-list state the header subclass reads to owner-draw the header.
-struct HeaderState {
-    sort_col: i32,
-    ascending: bool,
-    theme: Theme,
-}
-
 impl ListView {
     pub fn create(parent: Wnd, id: u16) -> ListView {
         let lv = ListView(create(
             parent,
-            "SysListView32",
+            LIST_CLASS,
             "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x0001, /* LVS_REPORT */
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT,
             id,
         ));
         lv.0.send(
@@ -760,26 +769,17 @@ impl ListView {
             0,
             (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM,
         );
-        // Leak a HeaderState for process life (one list per window, lives as
-        // long as the window) and subclass the list to owner-draw its header.
-        let hs = Box::into_raw(Box::new(HeaderState {
-            sort_col: -1,
-            ascending: true,
-            theme: make_theme(false), // placeholder; set by apply_theme()
-        }));
-        unsafe {
-            SetWindowSubclass(lv.0 .0, Some(list_subclass), SUBCLASS_ID, hs as usize);
-        }
+        lv.set_sort_state(0); // paints the header
         lv
     }
 
     fn header(self) -> HWND {
         self.0.send(LVM_GETHEADER, 0, 0) as HWND
     }
-    fn hs(self) -> *mut HeaderState {
-        let mut refdata: usize = 0;
-        unsafe { GetWindowSubclass(self.0 .0, Some(list_subclass), SUBCLASS_ID, &mut refdata) };
-        refdata as *mut HeaderState
+    /// Install list_subclass, or change the sort indicator it draws: 0 for none,
+    /// else (column + 1) << 1 | ascending.
+    fn set_sort_state(self, state: usize) {
+        unsafe { SetWindowSubclass(self.0 .0, Some(list_subclass), SUBCLASS_ID, state) };
     }
 
     /// The list owns its current image list; free the one it replaces.
@@ -850,9 +850,18 @@ impl ListView {
             self.0.send(LVM_SETITEMW, 0, &it as *const LVITEMW as LPARAM);
         });
     }
+    /// Give a row the background `tint` (1 or 2) of set_row_tints, or 0 for none.
+    pub fn set_tint(self, row: usize, tint: u8) {
+        let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+        it.mask = LVIF_PARAM;
+        it.iItem = row as i32;
+        it.lParam = tint as LPARAM;
+        self.0.send(LVM_SETITEMW, 0, &it as *const LVITEMW as LPARAM);
+        self.redraw_row(row);
+    }
     /// Repaint a whole row: the list itself only repaints a changed cell, and
     /// may leave out the strip before the icon.
-    pub fn redraw_row(self, row: usize) {
+    fn redraw_row(self, row: usize) {
         let mut rc = self.item_rect(row, LVIR_BOUNDS);
         rc.left = 0;
         rc.right = rc.right.max(self.client_width());
@@ -914,38 +923,17 @@ impl ListView {
     /// draws faint column guidelines down the client, so rows are fully
     /// owner-drawn and the area below them is repainted (see list_customdraw).
     /// The header is owner-drawn too and carries no style.
-    pub fn apply_theme(self, theme: Theme) {
-        self.0.send(LVM_SETBKCOLOR, 0, theme.ctrl_bg as LPARAM);
-        theme::set_explorer_theme(self.0 .0, theme.dark);
-        let hdr = self.header();
-        if !hdr.is_null() {
-            Wnd(hdr).disable_theme();
-        }
-        let hs = self.hs();
-        if !hs.is_null() {
-            unsafe { (*hs).theme = theme };
-            if !hdr.is_null() {
-                unsafe { SetWindowSubclass(hdr, Some(header_subclass), SUBCLASS_ID, hs as usize) };
-            }
-        }
-        self.0.invalidate();
-        if !hdr.is_null() {
-            unsafe { InvalidateRect(hdr, null(), 1) };
-        }
+    fn apply_theme(self, dark: bool) {
+        self.0.send(LVM_SETBKCOLOR, 0, theme::palette(dark).ctrl_bg as LPARAM);
+        theme::set_explorer_theme(self.0 .0, dark);
+        let header = Wnd(self.header());
+        header.disable_theme();
+        unsafe { SetWindowSubclass(header.0, Some(header_subclass), SUBCLASS_ID, 0) };
     }
 
-    pub fn set_sort_indicator(self, col: i32, order: SortOrder) {
-        let hs = self.hs();
-        if !hs.is_null() {
-            unsafe {
-                (*hs).sort_col = col;
-                (*hs).ascending = matches!(order, SortOrder::Ascending);
-            }
-        }
-        let hdr = self.header();
-        if !hdr.is_null() {
-            unsafe { InvalidateRect(hdr, null(), 1) };
-        }
+    pub fn set_sort_indicator(self, col: i32, ascending: bool) {
+        self.set_sort_state((col as usize + 1) << 1 | ascending as usize);
+        Wnd(self.header()).invalidate();
     }
 }
 
@@ -1001,59 +989,65 @@ fn tray_data(owner: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
-/// Show a context menu at a screen position, by default the cursor. The choice
-/// arrives as Event::Command, like a button click.
-pub fn show_popup(owner: Wnd, items: &[(&str, u16)], at: Option<(i32, i32)>) {
-    unsafe {
-        let menu = CreatePopupMenu();
-        for (label, id) in items {
-            with_wide_str(label, |p| AppendMenuW(menu, MF_STRING, *id as usize, p));
-        }
+/// Show a context menu at a screen position, by default the cursor, once the
+/// current event is done. The choice arrives as Event::Command, like a button click.
+pub fn show_popup(owner: Wnd, items: &'static [(&'static str, u16)], at: Option<(i32, i32)>) {
+    let (x, y) = at.unwrap_or_else(|| {
         let mut pt = POINT { x: 0, y: 0 };
-        match at {
-            Some((x, y)) => pt = POINT { x, y },
-            None => _ = GetCursorPos(&mut pt),
+        unsafe { GetCursorPos(&mut pt) };
+        (pt.x, pt.y)
+    });
+    run_later(owner, move || unsafe {
+        let menu = CreatePopupMenu();
+        for &(label, id) in items {
+            with_wide_str(label, |p| AppendMenuW(menu, MF_STRING, id as usize, p));
         }
         SetForegroundWindow(owner.0);
-        TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, owner.0, null());
+        TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_RIGHTBUTTON, x, y, owner.0, null());
         DestroyMenu(menu);
-    }
+    });
 }
 
 // --- painting helpers ---
 
-pub fn fill(hdc: HDC, rc: &RECT, color: u32) {
-    unsafe { FillRect(hdc, rc, brush_for(color)) };
-}
-
-pub fn frame(hdc: HDC, rc: &RECT, color: u32) {
-    unsafe { FrameRect(hdc, rc, brush_for(color)) };
-}
-
-pub fn draw_text(hdc: HDC, text: &str, rc: &RECT, color: u32, flags: u32, font: HFONT) {
+/// The stock brush that SetDCBrushColor colors: nothing to create, cache or free.
+fn dc_brush(hdc: HDC, color: u32) -> HBRUSH {
     unsafe {
-        let old = if font.is_null() {
-            null_mut()
-        } else {
-            SelectObject(hdc, font as _)
-        };
-        SetBkMode(hdc, 1); // TRANSPARENT
-        SetTextColor(hdc, color as COLORREF);
-        let w = wide(text);
-        let mut r = *rc;
-        DrawTextW(hdc, w.as_ptr(), -1, &mut r, flags);
-        if !old.is_null() {
-            SelectObject(hdc, old);
-        }
+        SetDCBrushColor(hdc, color as COLORREF);
+        GetStockObject(DC_BRUSH) as HBRUSH
     }
 }
 
-fn text_size(hdc: HDC, text: &str, font: HFONT) -> (i32, i32) {
+pub fn fill(hdc: HDC, rc: &RECT, color: u32) {
+    unsafe { FillRect(hdc, rc, dc_brush(hdc, color)) };
+}
+
+pub fn frame(hdc: HDC, rc: &RECT, color: u32) {
+    unsafe { FrameRect(hdc, rc, dc_brush(hdc, color)) };
+}
+
+pub fn draw_text(hdc: HDC, text: &str, rc: &RECT, color: u32, flags: u32, font: &Font) {
     let w = wide(text);
+    draw_wide(hdc, &w[..w.len() - 1], rc, color, flags, font.0);
+}
+
+/// Draw UTF-16 text, without its NUL.
+fn draw_wide(hdc: HDC, text: &[u16], rc: &RECT, color: u32, flags: u32, font: HFONT) {
+    let mut rc = *rc;
+    unsafe {
+        let old = SelectObject(hdc, font as _);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, color as COLORREF);
+        DrawTextW(hdc, text.as_ptr(), text.len() as i32, &mut rc, flags);
+        SelectObject(hdc, old);
+    }
+}
+
+fn text_size(hdc: HDC, text: &[u16], font: HFONT) -> (i32, i32) {
     let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe {
         let old = SelectObject(hdc, font as _);
-        DrawTextW(hdc, w.as_ptr(), -1, &mut rc, DT_CALCRECT | DT_SINGLELINE);
+        DrawTextW(hdc, text.as_ptr(), text.len() as i32, &mut rc, DT_CALCRECT | DT_SINGLELINE);
         SelectObject(hdc, old);
     }
     (rc.right, rc.bottom)
@@ -1065,23 +1059,21 @@ fn control_font(hwnd: HWND) -> HFONT {
 
 fn fill_triangle(hdc: HDC, pts: &[POINT], color: u32) {
     unsafe {
-        let br = CreateSolidBrush(color as COLORREF);
-        let old_br = SelectObject(hdc, br as _);
+        let old_br = SelectObject(hdc, dc_brush(hdc, color) as _);
         let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
         Polygon(hdc, pts.as_ptr(), pts.len() as i32);
         SelectObject(hdc, old_br);
         SelectObject(hdc, old_pen);
-        DeleteObject(br as _);
     }
 }
 
 /// Sample text on the swatch's color, the way a list row shows it.
-fn draw_swatch(dis: &DRAWITEMSTRUCT, theme: Theme, color: u32) {
+fn draw_swatch(dis: &DRAWITEMSTRUCT, theme: &Palette, color: u32) {
     fill(dis.hDC, &dis.rcItem, color);
-    frame(dis.hDC, &dis.rcItem, theme.btn_border);
-    draw_text(
+    frame(dis.hDC, &dis.rcItem, theme.border);
+    draw_wide(
         dis.hDC,
-        &Wnd(dis.hwndItem).text(),
+        read_text(dis.hwndItem, &mut [0; 64]),
         &dis.rcItem,
         theme::readable_text(color, theme.text),
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1091,9 +1083,10 @@ fn draw_swatch(dis: &DRAWITEMSTRUCT, theme: Theme, color: u32) {
 
 /// A checkbox in dark mode: the native themed box, and the label in our text
 /// color, which the native painting ignores (it stays black).
-fn draw_dark_checkbox(cd: &NMCUSTOMDRAW, theme: Theme) {
+fn draw_dark_checkbox(cd: &NMCUSTOMDRAW) {
     let (hdc, rc, hwnd) = (cd.hdc, cd.rc, cd.hdr.hwndFrom);
     let wnd = Wnd(hwnd);
+    let theme = theme::palette(true);
     let dpi = dpi_for(wnd);
     let bst = wnd.send(BM_GETSTATE, 0, 0) as u32;
     let enabled = unsafe { IsWindowEnabled(hwnd) } != 0;
@@ -1107,7 +1100,7 @@ fn draw_dark_checkbox(cd: &NMCUSTOMDRAW, theme: Theme) {
         };
     fill(hdc, &rc, theme.bg);
 
-    let mut size = SIZE { cx: 13 * dpi / 96, cy: 13 * dpi / 96 };
+    let mut size = SIZE { cx: scale(dpi, 13), cy: scale(dpi, 13) };
     unsafe {
         let style = with_wide_str("Button", |p| OpenThemeDataForDpi(hwnd, p, dpi as u32));
         GetThemePartSize(style, hdc, BP_CHECKBOX, state, null(), TS_DRAW, &mut size);
@@ -1118,23 +1111,24 @@ fn draw_dark_checkbox(cd: &NMCUSTOMDRAW, theme: Theme) {
         CloseThemeData(style);
     }
 
-    let text = wnd.text();
+    let mut buf = [0; 128];
+    let text = read_text(hwnd, &mut buf);
     let font = control_font(hwnd);
-    let color = if enabled { theme.text } else { theme.btn_border };
+    let color = if enabled { theme.text } else { theme.border };
     let mut label = rc;
-    label.left += size.cx + 4 * dpi / 96;
-    draw_text(hdc, &text, &label, color, DT_LEFT | DT_VCENTER | DT_SINGLELINE, font);
+    label.left += size.cx + scale(dpi, 4);
+    draw_wide(hdc, text, &label, color, DT_LEFT | DT_VCENTER | DT_SINGLELINE, font);
 
     let cues_hidden = wnd.send(WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS != 0;
     if bst & BST_FOCUS != 0 && !cues_hidden {
-        let (w, h) = text_size(hdc, &text, font);
+        let (w, h) = text_size(hdc, text, font);
         let top = rc.top + (rc.bottom - rc.top - h) / 2;
         let focus = RECT { left: label.left - 1, top, right: label.left + w + 1, bottom: top + h };
         unsafe { DrawFocusRect(hdc, &focus) };
     }
 }
 
-fn draw_status(dis: &DRAWITEMSTRUCT, theme: Theme) {
+fn draw_status(dis: &DRAWITEMSTRUCT, theme: &Palette) {
     fill(dis.hDC, &dis.rcItem, theme.bg);
     let sep = RECT {
         left: dis.rcItem.left,
@@ -1146,10 +1140,9 @@ fn draw_status(dis: &DRAWITEMSTRUCT, theme: Theme) {
     let mut text_rc = dis.rcItem;
     text_rc.left += 8;
     text_rc.top += 1;
-    let text = Wnd(dis.hwndItem).text();
-    draw_text(
+    draw_wide(
         dis.hDC,
-        &text,
+        read_text(dis.hwndItem, &mut [0; 512]),
         &text_rc,
         theme.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -1157,7 +1150,8 @@ fn draw_status(dis: &DRAWITEMSTRUCT, theme: Theme) {
     );
 }
 
-fn draw_owner_item(dis: &DRAWITEMSTRUCT, theme: Theme) {
+fn draw_owner_item(dis: &DRAWITEMSTRUCT) {
+    let theme = Wnd(dis.hwndItem).palette();
     let tag = ud(dis.hwndItem);
     if tag & TAG_SWATCH != 0 {
         draw_swatch(dis, theme, (tag >> SWATCH_SHIFT) as u32 & 0xFF_FFFF);
@@ -1168,13 +1162,13 @@ fn draw_owner_item(dis: &DRAWITEMSTRUCT, theme: Theme) {
 
 // --- list item + header custom draw ---
 
-fn list_customdraw(lp: LPARAM, h: &impl Handler) -> LRESULT {
+fn list_customdraw(lp: LPARAM) -> LRESULT {
     let cd = unsafe { &*(lp as *const NMLVCUSTOMDRAW) }.nmcd;
     let list = ListView(Wnd(cd.hdr.hwndFrom));
     match cd.dwDrawStage {
         CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT,
         CDDS_ITEMPREPAINT => {
-            draw_list_row(list, &cd, h);
+            draw_list_row(list, &cd);
             CDRF_SKIPDEFAULT as LRESULT
         }
         CDDS_POSTPAINT => {
@@ -1185,7 +1179,7 @@ fn list_customdraw(lp: LPARAM, h: &impl Handler) -> LRESULT {
                 n => list.item_rect(n as usize - 1, LVIR_BOUNDS).bottom,
             };
             if top < bottom {
-                fill(cd.hdc, &RECT { left: 0, top, right, bottom }, h.theme().ctrl_bg);
+                fill(cd.hdc, &RECT { left: 0, top, right, bottom }, list.0.palette().ctrl_bg);
             }
             CDRF_DODEFAULT as LRESULT
         }
@@ -1193,23 +1187,27 @@ fn list_customdraw(lp: LPARAM, h: &impl Handler) -> LRESULT {
     }
 }
 
-fn draw_list_row(list: ListView, cd: &NMCUSTOMDRAW, h: &impl Handler) {
+fn draw_list_row(list: ListView, cd: &NMCUSTOMDRAW) {
     let (hdc, row) = (cd.hdc, cd.dwItemSpec);
     // Not CDIS_SELECTED: the selection stays visible while a button has the focus.
+    let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+    it.mask = LVIF_IMAGE | LVIF_PARAM;
+    it.iItem = row as i32;
+    list.0.send(LVM_GETITEMW, 0, &mut it as *mut LVITEMW as LPARAM);
+
+    let theme = list.0.palette();
     let (bg, fg) = if list.0.send(LVM_GETITEMSTATE, row, LVIS_SELECTED as LPARAM) != 0 {
-        let theme = h.theme();
         (theme.sel_bg, theme.sel_text)
+    } else if matches!(it.lParam, 1 | 2) {
+        let bg = list.0.row_tint(it.lParam as i32);
+        (bg, theme::readable_text(bg, theme.text))
     } else {
-        h.row_colors(row)
+        (theme.ctrl_bg, theme.text)
     };
     let mut rc = list.item_rect(row, LVIR_BOUNDS);
     rc.right = rc.right.max(list.client_width());
     fill(hdc, &rc, bg);
 
-    let mut it: LVITEMW = unsafe { std::mem::zeroed() };
-    it.mask = LVIF_IMAGE;
-    it.iItem = row as i32;
-    list.0.send(LVM_GETITEMW, 0, &mut it as *mut LVITEMW as LPARAM);
     let images = list.0.send(LVM_GETIMAGELIST, LVSIL_SMALL as WPARAM, 0) as HIMAGELIST;
     let (mut cx, mut cy) = (0, 0);
     if it.iImage >= 0 && unsafe { ImageList_GetIconSize(images, &mut cx, &mut cy) } != 0 {
@@ -1218,10 +1216,10 @@ fn draw_list_row(list: ListView, cd: &NMCUSTOMDRAW, h: &impl Handler) {
         unsafe { ImageList_Draw(images, it.iImage, hdc, x, y, ILD_TRANSPARENT) };
     }
 
-    let pad = 6 * dpi_for(list.0) / 96;
+    let pad = scale(dpi_for(list.0), 6);
     let mut buf = [0u16; 512];
     unsafe {
-        SetBkMode(hdc, 1); // TRANSPARENT
+        SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, fg as COLORREF);
     }
     for col in 0..Wnd(list.header()).send(HDM_GETITEMCOUNT, 0, 0) as i32 {
@@ -1241,25 +1239,15 @@ fn draw_list_row(list: ListView, cd: &NMCUSTOMDRAW, h: &impl Handler) {
     }
 }
 
-fn header_item_text(header: HWND, col: i32) -> String {
-    let mut buf = [0u16; 128];
-    let mut it: HDITEMW = unsafe { std::mem::zeroed() };
-    it.mask = HDI_TEXT;
-    it.pszText = buf.as_mut_ptr();
-    it.cchTextMax = buf.len() as i32;
-    unsafe { SendMessageW(header, HDM_GETITEMW, col as WPARAM, &mut it as *mut HDITEMW as LPARAM) };
-    from_wide(&buf)
-}
-
 /// Header background with its bottom border, for a column or the empty tail.
-fn fill_header(hdc: HDC, rc: &RECT, theme: Theme) {
+fn fill_header(hdc: HDC, rc: &RECT, theme: &Palette) {
     fill(hdc, rc, theme.btn_face);
     fill(hdc, &RECT { top: rc.bottom - 1, ..*rc }, theme.border);
 }
 
 /// The header right of its last column, which the control itself would paint
 /// in a system color.
-fn draw_header_tail(hdc: HDC, header: HWND, theme: Theme) {
+fn draw_header_tail(hdc: HDC, header: HWND) {
     let wnd = Wnd(header);
     let (right, bottom) = wnd.client_size();
     let mut last = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -1268,12 +1256,13 @@ fn draw_header_tail(hdc: HDC, header: HWND, theme: Theme) {
         wnd.send(HDM_GETITEMRECT, count as WPARAM - 1, &mut last as *mut RECT as LPARAM);
     }
     if last.right < right {
-        fill_header(hdc, &RECT { left: last.right, top: 0, right, bottom }, theme);
+        fill_header(hdc, &RECT { left: last.right, top: 0, right, bottom }, wnd.palette());
     }
 }
 
-fn draw_header_item(hdc: HDC, rc: RECT, col: i32, hs: &HeaderState, header: HWND) {
-    let theme = hs.theme;
+/// `sort` as in ListView::set_sort_state.
+fn draw_header_item(hdc: HDC, rc: RECT, col: usize, sort: usize, header: HWND) {
+    let theme = Wnd(header).palette();
     fill_header(hdc, &rc, theme);
     let div = RECT {
         left: rc.right - 1,
@@ -1285,19 +1274,25 @@ fn draw_header_item(hdc: HDC, rc: RECT, col: i32, hs: &HeaderState, header: HWND
     let mut text_rc = rc;
     text_rc.left += 6;
     text_rc.right -= 18;
-    let text = header_item_text(header, col);
-    draw_text(
+    let mut buf = [0u16; 128];
+    let mut it: HDITEMW = unsafe { std::mem::zeroed() };
+    it.mask = HDI_TEXT;
+    it.pszText = buf.as_mut_ptr();
+    it.cchTextMax = buf.len() as i32;
+    Wnd(header).send(HDM_GETITEMW, col, &mut it as *mut HDITEMW as LPARAM);
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    draw_wide(
         hdc,
-        &text,
+        &buf[..len],
         &text_rc,
         theme.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         control_font(header),
     );
-    if hs.sort_col == col {
+    if sort >> 1 == col + 1 {
         let cx = rc.right - 11;
         let cy = (rc.top + rc.bottom) / 2;
-        let pts = if hs.ascending {
+        let pts = if sort & 1 != 0 {
             [
                 POINT { x: cx, y: cy + 3 },
                 POINT { x: cx + 8, y: cy + 3 },
@@ -1320,22 +1315,21 @@ extern "system" fn list_subclass(
     wp: WPARAM,
     lp: LPARAM,
     _id: usize,
-    refdata: usize,
+    sort: usize,
 ) -> LRESULT {
     if msg == WM_NOTIFY {
         let nm = unsafe { &*(lp as *const NMHDR) };
-        let hdr = unsafe { SendMessageW(hwnd, LVM_GETHEADER, 0, 0) } as HWND;
-        if nm.hwndFrom == hdr && nm.code == NM_CUSTOMDRAW && refdata != 0 {
-            let cd = unsafe { &mut *(lp as *mut NMCUSTOMDRAW) };
-            let hs = unsafe { &*(refdata as *const HeaderState) };
+        let hdr = ListView(Wnd(hwnd)).header();
+        if nm.hwndFrom == hdr && nm.code == NM_CUSTOMDRAW {
+            let cd = unsafe { &*(lp as *const NMCUSTOMDRAW) };
             return match cd.dwDrawStage {
                 CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT,
                 CDDS_POSTPAINT => {
-                    draw_header_tail(cd.hdc, hdr, hs.theme);
+                    draw_header_tail(cd.hdc, hdr);
                     CDRF_DODEFAULT as LRESULT
                 }
                 CDDS_ITEMPREPAINT => {
-                    draw_header_item(cd.hdc, cd.rc, cd.dwItemSpec as i32, hs, hdr);
+                    draw_header_item(cd.hdc, cd.rc, cd.dwItemSpec, sort, hdr);
                     CDRF_SKIPDEFAULT as LRESULT
                 }
                 _ => CDRF_DODEFAULT as LRESULT,
@@ -1352,12 +1346,12 @@ extern "system" fn header_subclass(
     wp: WPARAM,
     lp: LPARAM,
     _id: usize,
-    refdata: usize,
+    _refdata: usize,
 ) -> LRESULT {
     if msg == WM_ERASEBKGND {
-        let hs = unsafe { &*(refdata as *const HeaderState) };
-        let (right, bottom) = Wnd(hwnd).client_size();
-        fill_header(wp as HDC, &RECT { left: 0, top: 0, right, bottom }, hs.theme);
+        let wnd = Wnd(hwnd);
+        let (right, bottom) = wnd.client_size();
+        fill_header(wp as HDC, &RECT { left: 0, top: 0, right, bottom }, wnd.palette());
         return 1;
     }
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
@@ -1365,9 +1359,48 @@ extern "system" fn header_subclass(
 
 // --- generic window procedure ---
 
-fn handler_ref<'a, H: Handler>(hwnd: HWND) -> Option<&'a mut H> {
-    let p = ud(hwnd) as *mut H;
-    unsafe { p.as_mut() }
+/// Whether the name of a changed setting, a NUL-terminated string, is the one for
+/// the system colors.
+fn is_color_set(name: *const u16) -> bool {
+    let mut buf = [0u16; 32];
+    let mut len = 0;
+    while len < buf.len() {
+        buf[len] = unsafe { *name.add(len) };
+        if buf[len] == 0 {
+            break;
+        }
+        len += 1;
+    }
+    eq_wide(&buf[..len], "ImmersiveColorSet")
+}
+
+/// The state of a window; None before spawn() stored it and after WM_NCDESTROY.
+/// The Rc keeps it alive if the window is destroyed while an event is handled.
+fn window<H: Handler>(hwnd: HWND) -> Option<Rc<Window<H>>> {
+    let p = ud(hwnd) as *const Window<H>;
+    (!p.is_null()).then(|| unsafe {
+        Rc::increment_strong_count(p);
+        Rc::from_raw(p)
+    })
+}
+
+fn dispatch<H: Handler>(hwnd: HWND, ev: Event) {
+    if let Some(w) = window::<H>(hwnd) {
+        w.dispatch(ev);
+    }
+}
+
+type Task = Box<dyn FnOnce()>;
+
+thread_local! {
+    static TASKS: RefCell<VecDeque<(HWND, Task)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Run `task` from the message loop, with no handler busy: for menus and dialogs,
+/// which handle messages until they close. Dropped if `owner` is destroyed first.
+fn run_later(owner: Wnd, task: impl FnOnce() + 'static) {
+    TASKS.with_borrow_mut(|q| q.push_back((owner.0, Box::new(task))));
+    unsafe { PostMessageW(owner.0, WM_TASK, 0, 0) };
 }
 
 extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1380,80 +1413,66 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 return 0;
             }
             let id = (wp & 0xFFFF) as u16;
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::Command(id));
-            }
+            dispatch::<H>(hwnd, Event::Command(id));
             0
         }
         WM_NOTIFY => {
             let nm = unsafe { &*(lp as *const NMHDR) };
             if nm.code == NM_CUSTOMDRAW && ud(nm.hwndFrom) == TAG_CHECKBOX {
                 let cd = unsafe { &*(lp as *const NMCUSTOMDRAW) };
-                let theme = handler_ref::<H>(hwnd).map(|h| h.theme());
-                if let Some(theme) = theme.filter(|t| t.dark && cd.dwDrawStage == CDDS_PREPAINT) {
-                    draw_dark_checkbox(cd, theme);
+                if cd.dwDrawStage == CDDS_PREPAINT && Wnd(hwnd).is_dark() {
+                    draw_dark_checkbox(cd);
                     return CDRF_SKIPDEFAULT as LRESULT;
                 }
                 return CDRF_DODEFAULT as LRESULT;
             }
-            if get_class(nm.hwndFrom) == "SysListView32" {
-                if nm.code == NM_CUSTOMDRAW {
-                    if let Some(h) = handler_ref::<H>(hwnd) {
-                        return list_customdraw(lp, h);
-                    }
-                }
-                if nm.code == LVN_ITEMCHANGED {
+            if !is_class(nm.hwndFrom, LIST_CLASS) {
+                return 0;
+            }
+            match nm.code {
+                NM_CUSTOMDRAW => return list_customdraw(lp),
+                LVN_ITEMCHANGED => {
                     let nlv = unsafe { &*(lp as *const NMLISTVIEW) };
                     if nlv.uChanged & LVIF_STATE != 0 && nlv.iItem >= 0 {
                         ListView(Wnd(nm.hwndFrom)).redraw_row(nlv.iItem as usize);
                     }
                 }
-                if nm.code == NM_RCLICK {
+                NM_RCLICK => {
                     let row = unsafe { &*(lp as *const NMITEMACTIVATE) }.iItem;
-                    if let (Ok(row), Some(h)) = (usize::try_from(row), handler_ref::<H>(hwnd)) {
-                        h.on_event(Event::RowMenu(Some(row)));
+                    if let Ok(row) = usize::try_from(row) {
+                        dispatch::<H>(hwnd, Event::RowMenu(Some(row)));
                     }
                     return 1; // handled: no WM_CONTEXTMENU for the mouse
                 }
-                if nm.code == LVN_COLUMNCLICK {
+                LVN_COLUMNCLICK => {
                     let nlv = unsafe { &*(lp as *const NMLISTVIEW) };
-                    if let Some(h) = handler_ref::<H>(hwnd) {
-                        h.on_event(Event::ColumnClick(nlv.iSubItem));
-                    }
+                    dispatch::<H>(hwnd, Event::ColumnClick(nlv.iSubItem));
                 }
+                _ => {}
             }
             0
         }
         // Shift+F10 or the Menu key: the position is -1.
-        WM_CONTEXTMENU if lp as i32 == -1 && get_class(wp as HWND) == "SysListView32" => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::RowMenu(None));
-            }
+        WM_CONTEXTMENU if lp as i32 == -1 && is_class(wp as HWND, LIST_CLASS) => {
+            dispatch::<H>(hwnd, Event::RowMenu(None));
             0
         }
         WM_DRAWITEM => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                let theme = h.theme();
-                let dis = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
-                draw_owner_item(dis, theme);
-            }
+            draw_owner_item(unsafe { &*(lp as *const DRAWITEMSTRUCT) });
             1
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                let theme = h.theme();
-                // Buttons and labels sit on the window, and the corners of a rounded
-                // button show this brush; fields have their own background.
-                let on_window = matches!(msg, WM_CTLCOLORSTATIC | WM_CTLCOLORBTN);
-                let bg = if on_window { theme.bg } else { theme.ctrl_bg };
-                let hdc = wp as HDC;
-                unsafe {
-                    SetTextColor(hdc, theme.text as COLORREF);
-                    SetBkColor(hdc, bg as COLORREF);
-                }
-                return brush_for(bg) as LRESULT;
+            let theme = Wnd(hwnd).palette();
+            // Buttons and labels sit on the window, and the corners of a rounded
+            // button show this brush; fields have their own background.
+            let on_window = matches!(msg, WM_CTLCOLORSTATIC | WM_CTLCOLORBTN);
+            let bg = if on_window { theme.bg } else { theme.ctrl_bg };
+            let hdc = wp as HDC;
+            unsafe {
+                SetTextColor(hdc, theme.text as COLORREF);
+                SetBkColor(hdc, bg as COLORREF);
             }
-            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            brush_for(bg) as LRESULT
         }
         // What the dialog manager does for a real dialog: the focus comes back to
         // the same control, and Enter finds the default button.
@@ -1481,66 +1500,51 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             id => id | (DC_HASDEFID as LRESULT) << 16,
         },
         WM_ERASEBKGND => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                let theme = h.theme();
-                let hdc = wp as HDC;
-                let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                unsafe { GetClientRect(hwnd, &mut rc) };
-                fill(hdc, &rc, theme.bg);
-                return 1;
-            }
-            0
+            let wnd = Wnd(hwnd);
+            let (right, bottom) = wnd.client_size();
+            fill(wp as HDC, &RECT { left: 0, top: 0, right, bottom }, wnd.palette().bg);
+            1
         }
         WM_SIZE => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::Resize);
-            }
+            dispatch::<H>(hwnd, Event::Resize);
             0
         }
         WM_TIMER => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::Timer(wp as u32));
-            }
+            dispatch::<H>(hwnd, Event::Timer(wp as u32));
             0
         }
         WM_HOTKEY => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::Hotkey);
-            }
+            dispatch::<H>(hwnd, Event::Hotkey);
             0
         }
         m if m == WM_TRAY => {
-            let ev = (lp & 0xFFFF) as u32;
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                if ev == 0x0205 {
-                    h.on_event(Event::TrayRight);
-                } else if ev == 0x0203 || ev == 0x0202 {
-                    h.on_event(Event::TrayLeft);
-                }
+            match lp as u32 & 0xFFFF {
+                WM_RBUTTONUP => dispatch::<H>(hwnd, Event::TrayRight),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => dispatch::<H>(hwnd, Event::TrayLeft),
+                _ => {}
             }
             0
         }
         WM_SHORTCUT => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::Shortcut((wp != 0).then_some((lp as u32, wp as u32))));
+            let keys = (wp != 0).then_some((lp as u32, wp as u32));
+            dispatch::<H>(hwnd, Event::Shortcut(keys));
+            0
+        }
+        WM_TASK => {
+            let task = TASKS.with_borrow_mut(|q| {
+                q.iter().position(|t| t.0 == hwnd).and_then(|i| q.remove(i))
+            });
+            if let Some((_, task)) = task {
+                task();
             }
             0
         }
         WM_SETTINGCHANGE => {
-            if lp != 0 {
-                let mut buf = [0u16; 32];
-                let p = lp as *const u16;
-                for (i, slot) in buf.iter_mut().enumerate() {
-                    let c = unsafe { *p.add(i) };
-                    *slot = c;
-                    if c == 0 {
-                        break;
-                    }
-                }
-                if from_wide(&buf).eq_ignore_ascii_case("ImmersiveColorSet") {
-                    if let Some(h) = handler_ref::<H>(hwnd) {
-                        h.on_event(Event::ThemeChanged);
-                    }
+            // Sent for many settings, and several times for one theme switch.
+            if lp != 0 && is_color_set(lp as *const u16) {
+                let dark = theme::system_is_dark();
+                if dark != Wnd(hwnd).is_dark() {
+                    Wnd(hwnd).apply_theme(dark);
                 }
             }
             0
@@ -1548,34 +1552,29 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_DPICHANGED => {
             let dpi = (wp & 0xFFFF) as i32;
             Wnd(hwnd).set_icons(dpi);
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::DpiChanged(dpi));
-            }
+            dispatch::<H>(hwnd, Event::DpiChanged(dpi));
             let rc = unsafe { &*(lp as *const RECT) };
             Wnd(hwnd).move_to(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
             0
         }
         m if m == taskbar_created() => {
-            if let Some(h) = handler_ref::<H>(hwnd) {
-                h.on_event(Event::TaskbarCreated);
-            }
+            dispatch::<H>(hwnd, Event::TaskbarCreated);
             0
         }
         WM_DESTROY => {
-            let quit = handler_ref::<H>(hwnd).map(|h| {
-                h.on_event(Event::Destroy);
-                h.quits_app_on_close()
-            });
-            if quit == Some(true) {
+            dispatch::<H>(hwnd, Event::Destroy);
+            // The dialogs have an owner, the main window does not.
+            if unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
                 unsafe { PostQuitMessage(0) };
             }
             0
         }
         WM_NCDESTROY => {
-            let p = ud(hwnd) as *mut H;
+            TASKS.with_borrow_mut(|q| q.retain(|t| t.0 != hwnd));
+            let p = ud(hwnd) as *const Window<H>;
             if !p.is_null() {
-                drop(unsafe { Box::from_raw(p) });
-                set_ud(hwnd, 0);
+                set_ud(hwnd, 0); // first: dropping it can let more messages in
+                drop(unsafe { Rc::from_raw(p) });
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
@@ -1614,15 +1613,15 @@ fn register_class<H: Handler>(name: &str) {
 }
 
 /// Register the class, create the window, build the handler (which creates its
-/// children), and store it. The returned window participates in `pump`.
-pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> Wnd {
+/// children), store it, then apply the system theme and lay the window out. The
+/// returned window participates in `pump`.
+pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> WinResult<Wnd> {
     register_class::<H>(cfg.class_name);
     let cls = wide(cfg.class_name);
     let title = wide(cfg.title);
-    // Created hidden on purpose: build() applies the theme (which sets the class
-    // background brush via SetClassLongPtrW) and stores the handler before the
-    // first paint, so the initial frame is never shown with the default white
-    // COLOR_WINDOW brush. ShowWindow below reveals it already themed.
+    // Created hidden on purpose: the theme (which sets the class background brush)
+    // and the handler are in place before the first paint, so the initial frame is
+    // never shown with the default white COLOR_WINDOW brush.
     let (style, parent) = match cfg.owner {
         Some(o) => (WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, o.0),
         None => (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, null_mut()),
@@ -1643,6 +1642,9 @@ pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> Wnd {
             null(),
         )
     };
+    if hwnd.is_null() {
+        return Err(WinError::last());
+    }
     // The monitor, and so the DPI, is only known once the window exists.
     let dpi = dpi_for(Wnd(hwnd));
     Wnd(hwnd).set_icons(dpi);
@@ -1652,20 +1654,22 @@ pub fn spawn<H: Handler>(cfg: WindowCfg, build: impl FnOnce(Wnd) -> H) -> Wnd {
             null_mut(),
             0,
             0,
-            cfg.width * dpi / 96,
-            cfg.height * dpi / 96,
+            scale(dpi, cfg.width),
+            scale(dpi, cfg.height),
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         )
     };
-    let boxed = Box::into_raw(Box::new(build(Wnd(hwnd)))) as isize;
-    set_ud(hwnd, boxed);
+    let state = Rc::new(Window::new(build(Wnd(hwnd))));
+    set_ud(hwnd, Rc::into_raw(state) as isize); // released by WM_NCDESTROY
+    Wnd(hwnd).apply_theme(theme::system_is_dark());
+    dispatch::<H>(hwnd, Event::Resize);
     unsafe {
         // Focus rectangles appear once the keyboard is used, as in a dialog.
         SendMessageW(hwnd, WM_CHANGEUISTATE, UIS_INITIALIZE as WPARAM, 0);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
     }
-    Wnd(hwnd)
+    Ok(Wnd(hwnd))
 }
 
 /// Run the shared message loop until WM_QUIT.
@@ -1691,28 +1695,33 @@ pub fn error_box(text: &str) {
     });
 }
 
-/// Let the user pick a color, starting from `initial`; None if cancelled.
-/// `custom` fills the first custom color boxes.
-pub fn pick_color(owner: Wnd, initial: u32, custom: &[u32]) -> Option<u32> {
+/// Let the user pick a color once the current event is done, starting from
+/// `initial`; `picked` gets it unless they cancel. `custom` fills the first custom
+/// color boxes.
+pub fn pick_color(owner: Wnd, initial: u32, custom: &[u32], picked: impl FnOnce(u32) + 'static) {
     let mut boxes = [0xFF_FFFF; 16];
     for (slot, &color) in boxes.iter_mut().zip(custom) {
         *slot = color;
     }
-    let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
-    cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
-    cc.hwndOwner = owner.0;
-    cc.rgbResult = initial;
-    cc.lpCustColors = boxes.as_mut_ptr();
-    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
-    (unsafe { ChooseColorW(&mut cc) } != 0).then_some(cc.rgbResult)
+    run_later(owner, move || {
+        let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+        cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+        cc.hwndOwner = owner.0;
+        cc.rgbResult = initial;
+        cc.lpCustColors = boxes.as_mut_ptr();
+        cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+        if unsafe { ChooseColorW(&mut cc) } != 0 {
+            picked(cc.rgbResult);
+        }
+    });
 }
 
 /// Start an elevated copy with `args`; false if it failed or UAC was declined.
 pub fn run_as_admin(args: &str) -> bool {
     let mut path = [0u16; 260];
     let n = unsafe { GetModuleFileNameW(null_mut(), path.as_mut_ptr(), path.len() as u32) };
-    if n == 0 {
-        return false;
+    if n == 0 || n as usize == path.len() {
+        return false; // no path, or cut
     }
     let ret = with_wide_str("runas", |verb| {
         with_wide_str(args, |args| unsafe {
@@ -1737,4 +1746,54 @@ pub fn foreground_window() -> Option<Wnd> {
 pub fn set_self_affinity(w: Wnd, exclude: bool) {
     let aff = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
     unsafe { SetWindowDisplayAffinity(w.0, aff) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Weak;
+
+    /// Sends itself more events from within on_event, like a Win32 call would.
+    struct Nested {
+        window: Weak<Window<Nested>>,
+        log: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Handler for Nested {
+        fn on_event(&mut self, ev: Event) {
+            let window = self.window.upgrade().unwrap();
+            let log = |s| self.log.borrow_mut().push(s);
+            match ev {
+                Event::Command(1) => {
+                    log("command in");
+                    window.dispatch(Event::Timer(1));
+                    window.dispatch(Event::Resize);
+                    window.dispatch(Event::Hotkey);
+                    log("command out");
+                }
+                Event::Resize => {
+                    log("resize in");
+                    window.dispatch(Event::Destroy);
+                    log("resize out");
+                }
+                Event::Hotkey => log("hotkey"),
+                Event::Destroy => log("destroy"),
+                Event::Timer(_) => log("timer"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn nested_events_wait_their_turn() {
+        let log = Rc::default();
+        let window = Rc::new_cyclic(|w| Window::new(Nested { window: w.clone(), log: Rc::clone(&log) }));
+        window.dispatch(Event::Command(1));
+        // The timer tick is skipped, everything else runs after the busy event.
+        let expected =
+            ["command in", "command out", "resize in", "resize out", "hotkey", "destroy"];
+        assert_eq!(*log.borrow(), expected);
+        window.dispatch(Event::Timer(1));
+        assert_eq!(log.borrow().last(), Some(&"timer"));
+    }
 }

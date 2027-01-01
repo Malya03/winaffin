@@ -3,26 +3,26 @@
 //! (cmd.exe). We inject into the real owner but display the friendly client name.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, MAX_PATH};
-use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::ProcessStatus::GetModuleBaseNameW;
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible,
+    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
 };
 
 use crate::affinity::{self, AffinityStatus};
-use crate::ffi::{from_wide, load_library, proc_by_name, OwnedHandle, DWMWA_CLOAKED};
+use crate::ffi::{
+    eq_wide, from_wide, image_path, is_class, load_library, proc_by_name, OwnedHandle, WinResult,
+};
 use crate::pe::{process_arch, TargetArch};
 
+#[derive(Clone, PartialEq)]
 pub struct WindowInfo {
     pub hwnd: HWND,
     /// Process we inject into (conhost.exe for classic consoles).
@@ -57,7 +57,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
     let hr = unsafe {
         DwmGetWindowAttribute(
             hwnd,
-            DWMWA_CLOAKED,
+            DWMWA_CLOAKED as u32,
             &mut cloaked as *mut u32 as *mut c_void,
             4,
         )
@@ -73,7 +73,7 @@ pub fn enumerate(own: HWND) -> Vec<WindowInfo> {
     };
     unsafe { EnumWindows(Some(enum_proc), &mut ctx as *mut Ctx as LPARAM) };
 
-    let mut out = Vec::with_capacity(ctx.hwnds.len());
+    let mut out: Vec<WindowInfo> = Vec::with_capacity(ctx.hwnds.len());
     let mut title = [0u16; 512];
     for hwnd in ctx.hwnds {
         let tn = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
@@ -83,8 +83,17 @@ pub fn enumerate(own: HWND) -> Vec<WindowInfo> {
             continue; // closed since EnumWindows
         };
 
-        let name = process_name(client_pid).unwrap_or_else(|| format!("pid {client_pid}"));
-        let (arch, status) = probe(target_pid, hwnd);
+        // Most programs with several windows are asked only once.
+        let known = out.iter().find(|w| (w.display_pid, w.target_pid) == (client_pid, target_pid));
+        let (name, arch) = match known {
+            Some(w) => (w.name.clone(), w.arch),
+            None => (
+                process_name(client_pid).unwrap_or_else(|| format!("pid {client_pid}")),
+                open(target_pid)
+                    .and_then(|h| process_arch(h.get()))
+                    .unwrap_or(TargetArch::X64),
+            ),
+        };
         out.push(WindowInfo {
             hwnd,
             target_pid,
@@ -92,7 +101,7 @@ pub fn enumerate(own: HWND) -> Vec<WindowInfo> {
             name,
             title: title_s,
             arch,
-            status,
+            status: affinity::read_status(hwnd),
         });
     }
     out
@@ -104,9 +113,7 @@ fn owner_pids(hwnd: HWND) -> Option<(u32, u32)> {
     if unsafe { GetWindowThreadProcessId(hwnd, &mut client_pid) } == 0 {
         return None;
     }
-    let mut class = [0u16; 260];
-    let cn = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-    let target_pid = if from_wide(&class[..cn.max(0) as usize]) == "ConsoleWindowClass" {
+    let target_pid = if is_class(hwnd, "ConsoleWindowClass") {
         console_host_pid(hwnd, client_pid).unwrap_or(client_pid)
     } else {
         client_pid
@@ -124,66 +131,44 @@ pub fn display_name(hwnd: HWND) -> Option<String> {
     owner_pids(hwnd).and_then(|(client, _)| process_name(client))
 }
 
-fn probe(pid: u32, hwnd: HWND) -> (TargetArch, AffinityStatus) {
-    let status = affinity::read_status(hwnd);
-    let arch = match OwnedHandle::new(unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-    }) {
-        Ok(h) => process_arch(h.get()).unwrap_or(TargetArch::X64),
-        Err(_) => TargetArch::X64,
-    };
-    (arch, status)
+fn open(pid: u32) -> WinResult<OwnedHandle> {
+    OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
 }
 
-/// Friendly image name of a process (e.g. "cmd.exe").
+/// Image name of a process (e.g. "cmd.exe").
 fn process_name(pid: u32) -> Option<String> {
-    if let Ok(h) = OwnedHandle::new(unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid)
-    }) {
-        let mut buf = [0u16; MAX_PATH as usize];
-        let n =
-            unsafe { GetModuleBaseNameW(h.get(), std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
-        if n != 0 {
-            return Some(from_wide(&buf[..n as usize]));
-        }
+    let mut buf = [0u16; 1024];
+    if let Ok(h) = open(pid)
+        && let Some(path) = image_path(h.get(), &mut buf)
+    {
+        return path.rsplit(|&c| c == b'\\' as u16).next().map(from_wide);
     }
-    snapshot_name(pid)
+    with_snapshot(|e| (e.th32ProcessID == pid).then(|| from_wide(&e.szExeFile)))
 }
 
 /// Resolve the conhost.exe that actually owns a classic console window.
 fn console_host_pid(hwnd: HWND, client_pid: u32) -> Option<u32> {
     // Preferred: win32u!NtUserQueryWindow(hwnd, 1) gives the owning process id.
-    if let Some(win32u) = load_library("win32u.dll") {
-        if let Some(p) = proc_by_name(win32u, b"NtUserQueryWindow\0") {
-            type QueryWindow = unsafe extern "system" fn(HWND, i32) -> isize;
-            let f: QueryWindow = unsafe { std::mem::transmute(p) };
-            let pid = unsafe { f(hwnd, 1) } as u32;
-            if pid != 0 && pid != client_pid && name_is(pid, "conhost.exe") {
-                return Some(pid);
-            }
+    type QueryWindow = unsafe extern "system" fn(HWND, i32) -> isize;
+    static QUERY: OnceLock<Option<QueryWindow>> = OnceLock::new();
+    let query = QUERY.get_or_init(|| {
+        let p = proc_by_name(load_library("win32u.dll")?, c"NtUserQueryWindow")?;
+        Some(unsafe { std::mem::transmute::<*const c_void, QueryWindow>(p) })
+    });
+    if let Some(query) = query {
+        let pid = unsafe { query(hwnd, 1) } as u32;
+        if pid != 0
+            && pid != client_pid
+            && process_name(pid).is_some_and(|n| n.eq_ignore_ascii_case("conhost.exe"))
+        {
+            return Some(pid);
         }
     }
     // Fallback: a conhost.exe child of the console client.
     with_snapshot(|e| {
-        if e.th32ParentProcessID == client_pid
-            && from_wide(&e.szExeFile).eq_ignore_ascii_case("conhost.exe")
-        {
-            Some(e.th32ProcessID)
-        } else {
-            None
-        }
-    })
-}
-
-fn name_is(pid: u32, name: &str) -> bool {
-    process_name(pid)
-        .map(|n| n.eq_ignore_ascii_case(name))
-        .unwrap_or(false)
-}
-
-fn snapshot_name(pid: u32) -> Option<String> {
-    with_snapshot(|e| {
-        (e.th32ProcessID == pid).then(|| from_wide(&e.szExeFile))
+        let end = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+        (e.th32ParentProcessID == client_pid && eq_wide(&e.szExeFile[..end], "conhost.exe"))
+            .then_some(e.th32ProcessID)
     })
 }
 

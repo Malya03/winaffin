@@ -4,6 +4,7 @@
 //! resolves the folder; everything here is serde + std::fs.
 #![deny(unsafe_code)]
 
+use std::cell::OnceCell;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -225,7 +226,7 @@ impl RuleTarget {
 
 /// A regex auto-hide rule. The compiled `Regex` is cached in memory so ticks
 /// never recompile; it is never serialized.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct AutoHideRule {
     pub target: RuleTarget,
     pub pattern: String,
@@ -234,32 +235,31 @@ pub struct AutoHideRule {
     /// Window rules only: a process name never changes.
     #[serde(default)]
     pub auto_unhide: bool,
+    /// None inside if the pattern, edited by hand, is invalid.
     #[serde(skip)]
-    compiled: Option<Regex>,
+    compiled: OnceCell<Option<Regex>>,
 }
 
 impl AutoHideRule {
     pub fn new(target: RuleTarget, pattern: String, auto_unhide: bool) -> Self {
-        let compiled = Regex::new(&pattern).ok();
         AutoHideRule {
             target,
             pattern,
             enabled: true,
             auto_unhide: auto_unhide && target == RuleTarget::Window,
-            compiled,
+            compiled: OnceCell::new(),
         }
     }
 
-    /// Cached compiled regex (compiles once on first use after load).
-    pub fn regex(&mut self) -> Option<&Regex> {
-        if self.compiled.is_none() {
-            self.compiled = Regex::new(&self.pattern).ok();
-        }
-        self.compiled.as_ref()
+    fn is_match(&self, text: &str) -> bool {
+        self.compiled
+            .get_or_init(|| Regex::new(&self.pattern).ok())
+            .as_ref()
+            .is_some_and(|re| re.is_match(text))
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub hide_self: bool,
@@ -272,6 +272,11 @@ pub struct Settings {
     pub hotkey: Option<Hotkey>,
     #[serde(deserialize_with = "feedback_or_default")]
     pub hotkey_feedback: HotkeyFeedback,
+    /// Colors of the hotkey feedback; None is the built-in one.
+    #[serde(deserialize_with = "color_or_none")]
+    pub notification_hidden_color: Option<Color>,
+    #[serde(deserialize_with = "color_or_none")]
+    pub notification_visible_color: Option<Color>,
     pub dark_row_colors: RowColors,
     pub light_row_colors: RowColors,
     pub rules: Vec<AutoHideRule>,
@@ -288,6 +293,8 @@ impl Default for Settings {
             sort_ascending: true,
             hotkey: Some(Hotkey::DEFAULT),
             hotkey_feedback: HotkeyFeedback::default(),
+            notification_hidden_color: None,
+            notification_visible_color: None,
             dark_row_colors: RowColors::default(),
             light_row_colors: RowColors::default(),
             rules: Vec::new(),
@@ -326,16 +333,15 @@ impl Settings {
 
     /// None if no enabled rule matches the window, else whether one of those
     /// that do asks to unhide it once its title changes.
-    pub fn rule_match(&mut self, title: &str, process: &str) -> Option<bool> {
+    pub fn rule_match(&self, title: &str, process: &str) -> Option<bool> {
         let mut hit = None;
-        for rule in self.rules.iter_mut().filter(|r| r.enabled) {
+        for rule in self.rules.iter().filter(|r| r.enabled) {
             let hay = match rule.target {
                 RuleTarget::Window => title,
                 RuleTarget::Process => process,
             };
-            let auto_unhide = rule.auto_unhide && rule.target == RuleTarget::Window;
-            if rule.regex().is_some_and(|re| re.is_match(hay)) {
-                if auto_unhide {
+            if rule.is_match(hay) {
+                if rule.auto_unhide && rule.target == RuleTarget::Window {
                     return Some(true);
                 }
                 hit = Some(false);
@@ -379,12 +385,16 @@ mod tests {
             [{"target": "window", "pattern": "x", "enabled": true}]}"#;
         let s: Settings = serde_json::from_str(old).unwrap();
         assert!(s.watchdog && !s.rules[0].auto_unhide && s.hotkey == Some(Hotkey::DEFAULT));
+        assert_eq!((s.notification_hidden_color, s.notification_visible_color), (None, None));
 
-        let bad = r##"{"hotkey": "Bogus", "hotkey_feedback": "Bogus", "dark_row_colors": {"hidden": 7, "session": "#010203"},
+        let bad = r##"{"hotkey": "Bogus", "hotkey_feedback": "Bogus",
+            "notification_hidden_color": "red", "notification_visible_color": "#0A0B0C", "dark_row_colors": {"hidden": 7, "session": "#010203"},
             "rules": [{"target": "window", "pattern": "x", "enabled": true}]}"##;
         let s: Settings = serde_json::from_str(bad).unwrap();
         assert_eq!((s.hotkey, s.rules.len()), (Some(Hotkey::DEFAULT), 1));
         assert_eq!(s.hotkey_feedback, HotkeyFeedback::Toast);
+        assert_eq!(s.notification_hidden_color, None);
+        assert_eq!(s.notification_visible_color, Some(Color(ffi::rgb(10, 11, 12))));
         assert_eq!(s.dark_row_colors.hidden, None);
         assert_eq!(s.dark_row_colors.session, Some(Color(ffi::rgb(1, 2, 3))));
 
@@ -393,6 +403,7 @@ mod tests {
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!((back.hotkey, back.dark_row_colors), (None, off.dark_row_colors));
         assert_eq!(back.hotkey_feedback, HotkeyFeedback::Border);
+        assert_eq!(back.notification_visible_color, off.notification_visible_color);
     }
 
     #[test]
@@ -402,6 +413,7 @@ mod tests {
                 AutoHideRule::new(RuleTarget::Process, "^app".into(), true),
                 AutoHideRule::new(RuleTarget::Window, "Private".into(), true),
                 AutoHideRule::new(RuleTarget::Window, "Bank".into(), false),
+                AutoHideRule::new(RuleTarget::Window, "(".into(), true), // invalid: no match
             ],
             ..Settings::default()
         };

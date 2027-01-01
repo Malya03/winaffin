@@ -18,8 +18,7 @@ mod win_enum;
 
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
-    INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -32,18 +31,14 @@ const MIN_BUILD: u32 = 19041;
 
 /// Query the real OS build via ntdll!RtlGetVersion (not subject to manifest shimming).
 fn os_build() -> u32 {
-    if let Some(ntdll) = load_library("ntdll.dll") {
-        if let Some(p) = proc_by_name(ntdll, b"RtlGetVersion\0") {
-            type RtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
-            let f: RtlGetVersion = unsafe { std::mem::transmute(p) };
-            let mut vi: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
-            vi.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
-            if unsafe { f(&mut vi) } == 0 {
-                return vi.dwBuildNumber;
-            }
-        }
-    }
-    0
+    type RtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
+    let Some(p) = load_library("ntdll.dll").and_then(|m| proc_by_name(m, c"RtlGetVersion")) else {
+        return 0;
+    };
+    let f: RtlGetVersion = unsafe { std::mem::transmute(p) };
+    let mut vi: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    vi.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    if unsafe { f(&mut vi) } == 0 { vi.dwBuildNumber } else { 0 }
 }
 
 fn main() {
@@ -51,7 +46,7 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
         };
         InitCommonControlsEx(&icc);
     }
