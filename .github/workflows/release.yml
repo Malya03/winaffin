@@ -3,7 +3,16 @@ name: Release
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'assets/**'
+      - '**.md'
+      - '.github/workflows/**'
+      - '.gitea/workflows/**'
   workflow_dispatch:
+
+# Pushes with the same version update one release, so they must not overlap.
+concurrency:
+  group: release-${{ github.event_name }}
 
 permissions:
   contents: write
@@ -51,11 +60,12 @@ jobs:
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)`n" }
           Set-Content dist/SHA256SUMS.txt (-join $sums) -NoNewline
 
+      # An existing release gets the new files; its tag stays on the first commit.
       - name: Publish release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
-          tag_name: v${{ steps.package.outputs.version }}-r${{ github.run_number }}
+          tag_name: v${{ steps.package.outputs.version }}
           name: winaffin v${{ steps.package.outputs.version }} (${{ steps.package.outputs.sha }})
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
