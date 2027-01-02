@@ -48,9 +48,9 @@ use windows_sys::Win32::UI::Controls::{
     LVM_GETIMAGELIST, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETITEMTEXTW,
     LVM_GETITEMW, LVM_GETNEXTITEM, LVM_GETSUBITEMRECT, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
     LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
-    LVM_SETITEMSTATE, LVM_SETITEMW, LVNI_FOCUSED, LVNI_SELECTED, LVN_COLUMNCLICK,
+    LVM_SETITEMSTATE, LVM_SETITEMW, LVM_SUBITEMHITTEST, LVHITTESTINFO, LVNI_FOCUSED, LVNI_SELECTED, LVN_COLUMNCLICK,
     LVN_ITEMCHANGED, LVSIL_SMALL, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, NMCUSTOMDRAW, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, NM_RCLICK, TS_DRAW,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, TS_DRAW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, OpenThemeDataForDpi,
@@ -204,8 +204,10 @@ pub enum Event {
     Resize,
     Command(u16),
     ColumnClick(i32),
-    /// A context menu is wanted: on the right-clicked row, or from the keyboard.
-    RowMenu(Option<usize>),
+    /// A context menu is wanted: on the right-clicked row and column, or from the
+    /// keyboard.
+    RowMenu(Option<(usize, i32)>),
+    RowDblClick(usize),
     Timer(u32),
     Hotkey,
     /// A HotkeyBox captured (MOD_* flags, key), or was cancelled.
@@ -302,6 +304,10 @@ impl Wnd {
     /// Close the window once the current event is done.
     pub fn close(self) {
         unsafe { PostMessageW(self.0, WM_CLOSE, 0, 0) };
+    }
+    /// Send the window an Event::Command once the current event is done.
+    pub fn post_command(self, id: u16) {
+        unsafe { PostMessageW(self.0, WM_COMMAND, id as WPARAM, 0) };
     }
     pub fn focus(self) {
         unsafe {
@@ -600,6 +606,9 @@ impl Edit {
     }
     pub fn set_text(self, s: &str) {
         self.0.set_text(s);
+    }
+    pub fn focus(self) {
+        unsafe { SetFocus(self.0 .0) };
     }
     /// Horizontal padding and a placeholder cue banner (shown until typed into).
     pub fn configure(self, dpi: i32, cue: &str) {
@@ -904,6 +913,13 @@ impl ListView {
         }
         out
     }
+    /// Column at a point in client coordinates; None outside the cells.
+    fn column_at(self, pt: POINT) -> Option<i32> {
+        let mut hit: LVHITTESTINFO = unsafe { std::mem::zeroed() };
+        hit.pt = pt;
+        let row = self.0.send(LVM_SUBITEMHITTEST, 0, &mut hit as *mut LVHITTESTINFO as LPARAM);
+        (row != -1).then_some(hit.iSubItem)
+    }
     pub fn focused_index(self) -> Option<usize> {
         let i = self.0.send(LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as LPARAM);
         (i != -1).then_some(i as usize)
@@ -1003,7 +1019,11 @@ fn tray_data(owner: HWND) -> NOTIFYICONDATAW {
 
 /// Show a context menu at a screen position, by default the cursor, once the
 /// current event is done. The choice arrives as Event::Command, like a button click.
-pub fn show_popup(owner: Wnd, items: &'static [(&'static str, u16)], at: Option<(i32, i32)>) {
+pub fn show_popup(
+    owner: Wnd,
+    items: impl IntoIterator<Item = (&'static str, u16)> + 'static,
+    at: Option<(i32, i32)>,
+) {
     let (x, y) = at.unwrap_or_else(|| {
         let mut pt = POINT { x: 0, y: 0 };
         unsafe { GetCursorPos(&mut pt) };
@@ -1011,7 +1031,7 @@ pub fn show_popup(owner: Wnd, items: &'static [(&'static str, u16)], at: Option<
     });
     run_later(owner, move || unsafe {
         let menu = CreatePopupMenu();
-        for &(label, id) in items {
+        for (label, id) in items {
             with_wide_str(label, |p| AppendMenuW(menu, MF_STRING, id as usize, p));
         }
         SetForegroundWindow(owner.0);
@@ -1450,11 +1470,19 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     }
                 }
                 NM_RCLICK => {
-                    let row = unsafe { &*(lp as *const NMITEMACTIVATE) }.iItem;
-                    if let Ok(row) = usize::try_from(row) {
-                        dispatch::<H>(hwnd, Event::RowMenu(Some(row)));
+                    let click = unsafe { &*(lp as *const NMITEMACTIVATE) };
+                    if let Ok(row) = usize::try_from(click.iItem) {
+                        let list = ListView(Wnd(nm.hwndFrom));
+                        let col = list.column_at(click.ptAction).unwrap_or(click.iSubItem);
+                        dispatch::<H>(hwnd, Event::RowMenu(Some((row, col))));
                     }
                     return 1; // handled: no WM_CONTEXTMENU for the mouse
+                }
+                NM_DBLCLK => {
+                    let row = unsafe { &*(lp as *const NMITEMACTIVATE) }.iItem;
+                    if let Ok(row) = usize::try_from(row) {
+                        dispatch::<H>(hwnd, Event::RowDblClick(row));
+                    }
                 }
                 LVN_COLUMNCLICK => {
                     let nlv = unsafe { &*(lp as *const NMLISTVIEW) };
@@ -1572,6 +1600,16 @@ extern "system" fn wnd_proc<H: Handler>(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         m if m == taskbar_created() => {
             dispatch::<H>(hwnd, Event::TaskbarCreated);
             0
+        }
+        // Activate the owner while the dialog still exists: destroying the active
+        // window leaves the choice to Windows, which may take another program's.
+        WM_CLOSE => {
+            let owner = Wnd(unsafe { GetWindow(hwnd, GW_OWNER) });
+            // Not an owner in the tray, which has to stay hidden.
+            if owner.is_visible() && unsafe { GetForegroundWindow() } == hwnd {
+                owner.focus();
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_DESTROY => {
             dispatch::<H>(hwnd, Event::Destroy);

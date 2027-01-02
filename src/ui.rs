@@ -18,7 +18,7 @@ use crate::affinity::{self, AffinityStatus};
 use crate::ffi::WinError;
 use crate::overlay::Overlay;
 use crate::rules_ui;
-use crate::settings::{HotkeyFeedback, Settings};
+use crate::settings::{HotkeyFeedback, RuleTarget, Settings};
 use crate::settings_ui;
 use crate::theme;
 use crate::win32_ui::{
@@ -57,6 +57,9 @@ const ID_HIDE_SELF: u16 = 120;
 const ID_WATCHDOG: u16 = 121;
 const ID_AUTOREFRESH: u16 = 122;
 const ID_RULES_TOGGLE: u16 = 123;
+// Row menu ids, besides the buttons'.
+const ID_RULE_WINDOW: u16 = 125;
+const ID_RULE_PROCESS: u16 = 126;
 // Tray menu ids.
 const ID_TRAY_RESTORE: u16 = 130;
 const ID_TRAY_UNHIDE_EXIT: u16 = 131;
@@ -80,6 +83,11 @@ const BTN_LABELS: [(&str, u16); 9] = [
 const RULES_BTN_IDX: usize = 7;
 /// The first buttons act on the selected rows; the context menu repeats them.
 const ROW_ACTIONS: usize = 3;
+/// The rest of the context menu, in the order of the columns they belong to.
+const RULE_ITEMS: [(&str, u16); 2] = [
+    ("Create Window Rule...", ID_RULE_WINDOW),
+    ("Create Process Rule...", ID_RULE_PROCESS),
+];
 
 /// Row highlight: tells windows we hid from those hidden before or by others.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,13 +114,14 @@ struct Row {
     tint: Tint,
 }
 
-/// How often the rules tried to hide each window. Windows the user unhid are
-/// settled, so the rules leave them alone until Refresh.
+/// How often the rules tried to hide each window. Windows the user unhid and those
+/// that hang are settled, so the rules leave them alone until Refresh.
 #[derive(Default)]
 struct Attempts(HashMap<HWND, u8>);
 
 impl Attempts {
     const MAX: u8 = 3;
+    const SETTLED: u8 = u8::MAX;
 
     fn due(&self, hwnd: HWND) -> bool {
         self.0.get(&hwnd).is_none_or(|&n| n < Self::MAX)
@@ -122,7 +131,11 @@ impl Attempts {
         *n = n.saturating_add(1);
     }
     fn settle(&mut self, hwnd: HWND) {
-        self.0.insert(hwnd, Self::MAX);
+        self.0.insert(hwnd, Self::SETTLED);
+    }
+    /// Try again where the rules failed, for an edited rule.
+    fn forget_failures(&mut self) {
+        self.0.retain(|_, n| *n == Self::SETTLED);
     }
 }
 
@@ -154,6 +167,10 @@ pub struct App {
     /// Last failure, shown in the status strip until the next user action.
     notice: Option<String>,
     rules_win: Option<Wnd>,
+    rule_draft: rules_ui::Draft,
+    /// Title and process of the row the context menu is for. A refresh can move the
+    /// row while the menu is open.
+    menu_row: (String, String),
     settings_win: Option<Wnd>,
     /// Hotkey feedback on the screen, until TIMER_OVERLAY.
     overlay: Option<Overlay>,
@@ -221,6 +238,8 @@ impl App {
             attempted: Attempts::default(),
             notice: None,
             rules_win: None,
+            rule_draft: rules_ui::Draft::default(),
+            menu_row: Default::default(),
             settings_win: None,
             overlay: None,
             settings,
@@ -677,26 +696,74 @@ impl App {
         self.main.set_timer(TIMER_OVERLAY, ms);
     }
 
-    /// The row actions of the top buttons. Right-clicking outside the selection
-    /// moves it to that row first.
-    fn show_row_menu(&self, clicked: Option<usize>) {
+    /// The row actions of the top buttons, and a new rule for the clicked column
+    /// (for either one from elsewhere). Right-clicking outside the selection moves it
+    /// to that row first.
+    fn show_row_menu(&mut self, clicked: Option<(usize, i32)>) {
         let selected = self.list.selected_indices();
-        let at = match clicked {
-            Some(row) => {
+        let (row, at) = match clicked {
+            Some((row, _)) => {
                 if !selected.contains(&row) {
                     self.list.select_only(row);
                 }
-                None
+                (row, None)
             }
             None => {
                 let focused = self.list.focused_index().filter(|r| selected.contains(r));
                 let Some(row) = focused.or(selected.first().copied()) else {
                     return;
                 };
-                Some(self.list.menu_point(row))
+                (row, Some(self.list.menu_point(row)))
             }
         };
-        win32_ui::show_popup(self.main, &BTN_LABELS[..ROW_ACTIONS], at);
+        let Some(&i) = self.filtered.get(row) else { return };
+        let w = &self.windows[i];
+        self.menu_row = (w.title.clone(), w.name.clone());
+        let rules = match clicked {
+            Some((_, 0)) => &RULE_ITEMS[..1],
+            Some((_, 1)) => &RULE_ITEMS[1..],
+            _ => &RULE_ITEMS,
+        };
+        let items = BTN_LABELS[..ROW_ACTIONS].iter().chain(rules).copied();
+        win32_ui::show_popup(self.main, items, at);
+    }
+
+    fn open_rules(&mut self) {
+        if let Some(w) = self.rules_win.filter(|w| w.is_alive()) {
+            w.focus();
+        } else {
+            let (settings, draft) = (self.settings.clone(), self.rule_draft.clone());
+            self.rules_win = rules_ui::open(self.main, settings, draft).ok();
+        }
+    }
+
+    /// Open the rules with a new one for the row of the context menu filled in.
+    fn draft_rule(&mut self, target: RuleTarget) {
+        let text = match target {
+            RuleTarget::Window => &self.menu_row.0,
+            RuleTarget::Process => &self.menu_row.1,
+        };
+        self.rule_draft.set(Some((target, exact_pattern(text))));
+        self.open_rules();
+        if let Some(w) = self.rules_win {
+            w.post_command(rules_ui::ID_USE_DRAFT);
+        }
+    }
+
+    fn on_rule_edited(&mut self) {
+        self.prune();
+        self.reload();
+        {
+            // Hidden by an auto-unhide rule, now matched only by rules without it.
+            let s = self.settings.borrow();
+            for w in &self.windows {
+                if s.rule_match(&w.title, &w.name) == Some(false) {
+                    self.rule_hidden.remove(&w.hwnd);
+                }
+            }
+        }
+        self.attempted.forget_failures();
+        self.apply_rules();
     }
 
     fn watchdog_tick(&mut self) {
@@ -830,13 +897,10 @@ impl App {
                 }
             }
             ID_HIDE_TRAY => self.main.show(false),
-            ID_RULES => {
-                if let Some(w) = self.rules_win.filter(|w| w.is_alive()) {
-                    w.focus();
-                } else {
-                    self.rules_win = rules_ui::open(self.main, self.settings.clone()).ok();
-                }
-            }
+            ID_RULES => self.open_rules(),
+            ID_RULE_WINDOW => self.draft_rule(RuleTarget::Window),
+            ID_RULE_PROCESS => self.draft_rule(RuleTarget::Process),
+            rules_ui::ID_RULE_EDITED => self.on_rule_edited(),
             ID_SETTINGS => {
                 if let Some(w) = self.settings_win.filter(|w| w.is_alive()) {
                     w.focus();
@@ -903,11 +967,11 @@ impl Handler for App {
                 self.overlay = None;
             }
             Event::Timer(_) => {}
-            Event::RowMenu(row) => self.show_row_menu(row),
+            Event::RowMenu(clicked) => self.show_row_menu(clicked),
             Event::Hotkey => self.toggle_foreground(),
             Event::TrayLeft => self.restore(),
             Event::TrayRight => {
-                let items = &[
+                let items = [
                     ("Restore", ID_TRAY_RESTORE),
                     ("Unhide All & Exit", ID_TRAY_UNHIDE_EXIT),
                     ("Exit", ID_TRAY_EXIT),
@@ -916,7 +980,7 @@ impl Handler for App {
             }
             Event::DpiChanged(dpi) => self.set_dpi(dpi),
             Event::TaskbarCreated => self.tray.add(),
-            Event::Shortcut(_) => {}
+            Event::Shortcut(_) | Event::RowDblClick(_) => {}
             Event::Destroy => {
                 let _ = settings_ui::set_hotkey(self.main, None);
             }
@@ -933,6 +997,11 @@ fn cell_text(w: &WindowInfo, col: i32) -> Cow<'_, str> {
         4 => w.status.label().into(),
         _ => format!("0x{:X}", w.hwnd as usize).into(),
     }
+}
+
+/// A regex that matches exactly `text`.
+fn exact_pattern(text: &str) -> String {
+    format!("^{}$", regex::escape(text))
 }
 
 /// Compare two windows on a column (text columns ignore ASCII case).
@@ -1021,5 +1090,17 @@ mod tests {
             at.count(b);
         }
         assert!(!at.due(b));
+
+        // An edited rule is tried again, but not on windows the user unhid.
+        at.forget_failures();
+        assert!(at.due(b) && !at.due(a));
+    }
+
+    #[test]
+    fn exact_patterns_match_only_their_text() {
+        let title = r"C:\a+b (1) [x] | 100% #1 - Почта.*";
+        let re = regex::Regex::new(&exact_pattern(title)).unwrap();
+        assert!(re.is_match(title));
+        assert!(!re.is_match(&format!("{title}!")) && !re.is_match(&format!("!{title}")));
     }
 }

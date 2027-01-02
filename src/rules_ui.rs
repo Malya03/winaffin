@@ -1,7 +1,7 @@
 //! Regex auto-hide rules editor — a themed owned window, 100% safe Rust.
 #![deny(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use regex::Regex;
@@ -18,12 +18,22 @@ const ID_PATTERN: u16 = 201;
 const ID_ADD: u16 = 202;
 const ID_TOGGLE: u16 = 203;
 const ID_REMOVE: u16 = 204;
+const ID_EDIT: u16 = 205;
 const ID_CLOSE: u16 = 2; // IDCANCEL, which Esc sends
 const ID_LIST: u16 = 206;
 const ID_AUTO_UNHIDE: u16 = 207;
 const ID_TOGGLE_AUTO: u16 = 208;
+const ID_CANCEL_EDIT: u16 = 209;
+/// Posted to this window: take the rule in `Draft` into the editor.
+pub const ID_USE_DRAFT: u16 = 210;
+/// Posted to the main window after a rule was edited.
+pub const ID_RULE_EDITED: u16 = 140;
 
 const PATTERN_CUE: &str = "Regex pattern, e.g. ^Private";
+const HINT: &str = "Enter a regex, pick a target, then Add.";
+
+/// Target and pattern of a new rule, from the main window.
+pub type Draft = Rc<Cell<Option<(RuleTarget, String)>>>;
 
 /// Column titles and unscaled widths; the last one takes the rest (fit_pattern).
 const COLS: [(&str, i32); 4] =
@@ -31,10 +41,15 @@ const COLS: [(&str, i32); 4] =
 
 struct RulesDialog {
     win: Wnd,
+    main: Wnd,
     combo: ComboBox,
     pattern: Edit,
+    /// Reads Save while a rule is edited.
     add_btn: Button,
+    /// Visible while a rule is edited.
+    cancel_btn: Button,
     chk_auto: CheckBox,
+    edit_btn: Button,
     toggle_btn: Button,
     auto_btn: Button,
     remove_btn: Button,
@@ -42,12 +57,15 @@ struct RulesDialog {
     list: ListView,
     info: Label,
     settings: Rc<RefCell<Settings>>,
+    draft: Draft,
+    /// Index of the rule in the editor; None for a new one.
+    editing: Option<usize>,
     font: Font,
     dpi: i32,
 }
 
 impl RulesDialog {
-    fn new(win: Wnd, settings: Rc<RefCell<Settings>>) -> RulesDialog {
+    fn new(win: Wnd, main: Wnd, settings: Rc<RefCell<Settings>>, draft: Draft) -> RulesDialog {
         let dpi = win32_ui::dpi_for(win);
         let font = Font::new(dpi);
         // Created in Tab order.
@@ -57,9 +75,12 @@ impl RulesDialog {
         combo.select(0);
         let pattern = Edit::create(win, ID_PATTERN);
         let add_btn = Button::create_default(win, ID_ADD, "Add");
+        let cancel_btn = Button::create(win, ID_CANCEL_EDIT, "Cancel");
+        cancel_btn.wnd().show(false);
         let chk_auto =
             CheckBox::create(win, ID_AUTO_UNHIDE, "Auto-unhide when title stops matching");
         let list = ListView::create(win, ID_LIST);
+        let edit_btn = Button::create(win, ID_EDIT, "Edit");
         let toggle_btn = Button::create(win, ID_TOGGLE, "Toggle");
         let auto_btn = Button::create(win, ID_TOGGLE_AUTO, "Toggle Auto-Unhide");
         let remove_btn = Button::create(win, ID_REMOVE, "Remove");
@@ -67,17 +88,20 @@ impl RulesDialog {
         for (i, &(name, w)) in COLS.iter().enumerate() {
             list.insert_column(i as i32, name, scale(dpi, w));
         }
-        let info = Label::create(win, "Enter a regex, pick a target, then Add.");
+        let info = Label::create(win, HINT);
 
         if settings.borrow().hide_self {
             win32_ui::set_self_affinity(win, true);
         }
         let dlg = RulesDialog {
             win,
+            main,
             combo,
             pattern,
             add_btn,
+            cancel_btn,
             chk_auto,
+            edit_btn,
             toggle_btn,
             auto_btn,
             remove_btn,
@@ -85,6 +109,8 @@ impl RulesDialog {
             list,
             info,
             settings,
+            draft,
+            editing: None,
             font,
             dpi,
         };
@@ -113,7 +139,13 @@ impl RulesDialog {
         self.combo.wnd().move_to(m, m, combo_w, px(200)); // height of the drop-down
         self.combo.set_height(row_h);
         let pat_x = m + combo_w + gap;
-        let add_x = w - m - button_w(self.add_btn);
+        let mut right = w - m;
+        if self.editing.is_some() {
+            let cancel_w = button_w(self.cancel_btn);
+            self.cancel_btn.wnd().move_to(right - cancel_w, m, cancel_w, row_h);
+            right -= cancel_w + gap;
+        }
+        let add_x = right - button_w(self.add_btn);
         self.pattern.wnd().move_to(pat_x, m, add_x - gap - pat_x, row_h);
         self.add_btn.wnd().move_to(add_x, m, button_w(self.add_btn), row_h);
         let mut y = m + row_h + gap;
@@ -128,7 +160,7 @@ impl RulesDialog {
         self.fit_pattern();
 
         let mut x = m;
-        for b in [self.toggle_btn, self.auto_btn, self.remove_btn] {
+        for b in [self.edit_btn, self.toggle_btn, self.auto_btn, self.remove_btn] {
             b.wnd().move_to(x, by, button_w(b), row_h);
             x += button_w(b) + gap;
         }
@@ -195,6 +227,41 @@ impl RulesDialog {
         self.chk_auto.wnd().enable(window);
     }
 
+    /// Fill the editor, for the rule at `editing` or for a new one.
+    fn load(&mut self, target: RuleTarget, pattern: &str, auto_unhide: bool, editing: Option<usize>) {
+        self.combo.select((target == RuleTarget::Process) as usize);
+        self.pattern.set_text(pattern);
+        self.chk_auto.set_checked(auto_unhide);
+        self.on_target();
+        self.pattern.focus(); // before Cancel, which may have the focus, is hidden
+        self.editing = editing;
+        self.add_btn.wnd().set_text(if editing.is_some() { "Save" } else { "Add" });
+        self.cancel_btn.wnd().show(editing.is_some());
+        self.layout();
+    }
+
+    fn end_edit(&mut self) {
+        self.load(self.target(), "", false, None);
+    }
+
+    fn on_edit(&mut self, row: Option<usize>) {
+        let settings = Rc::clone(&self.settings);
+        let s = settings.borrow();
+        let Some((i, rule)) = row.and_then(|i| Some((i, s.rules.get(i)?))) else {
+            self.info.set_text("Select a rule first.");
+            return;
+        };
+        self.load(rule.target, &rule.pattern, rule.auto_unhide, Some(i));
+        self.info.set_text("Change the rule, then Save.");
+    }
+
+    fn on_draft(&mut self) {
+        if let Some((target, pattern)) = self.draft.take() {
+            self.load(target, &pattern, false, None);
+            self.info.set_text("Review the pattern, then Add.");
+        }
+    }
+
     fn on_toggle_auto(&self) {
         let Some(i) = self.selected() else {
             self.info.set_text("Select a rule first.");
@@ -208,13 +275,18 @@ impl RulesDialog {
                 return;
             }
             rule.auto_unhide = !rule.auto_unhide;
+            if self.editing == Some(i) {
+                self.chk_auto.set_checked(rule.auto_unhide); // or Save would undo it
+                self.on_target();
+            }
             s.save();
         }
         self.populate();
         self.list.set_selection(i, true, true);
     }
 
-    fn on_add(&self) {
+    /// Add the rule in the editor, or save the one being edited.
+    fn on_add(&mut self) {
         let pat = self.pattern.text();
         if pat.is_empty() {
             self.info.set_text("Pattern is empty.");
@@ -225,6 +297,18 @@ impl RulesDialog {
             return;
         }
         let rule = AutoHideRule::new(self.target(), pat, self.chk_auto.is_checked());
+        if let Some(i) = self.editing {
+            let changed = self.settings.borrow_mut().replace_rule(i, rule);
+            if changed {
+                self.settings.borrow().save();
+                self.main.post_command(ID_RULE_EDITED);
+            }
+            self.end_edit();
+            self.populate();
+            self.list.set_selection(i, true, true);
+            self.info.set_text("Rule saved.");
+            return;
+        }
         {
             let mut s = self.settings.borrow_mut();
             s.rules.push(rule);
@@ -246,7 +330,7 @@ impl RulesDialog {
         self.populate();
     }
 
-    fn on_remove(&self) {
+    fn on_remove(&mut self) {
         let Some(i) = self.selected() else { return };
         {
             let mut s = self.settings.borrow_mut();
@@ -255,6 +339,11 @@ impl RulesDialog {
             }
             s.rules.remove(i);
             s.save();
+        }
+        match self.editing {
+            Some(e) if e == i => self.end_edit(),
+            Some(e) if e > i => self.editing = Some(e - 1),
+            _ => {}
         }
         self.populate();
         self.info.set_text("Rule removed.");
@@ -267,6 +356,13 @@ impl Handler for RulesDialog {
             Event::Resize => self.layout(),
             Event::Command(ID_ADD) => self.on_add(),
             Event::Command(ID_COMBO) => self.on_target(),
+            Event::Command(ID_EDIT) => self.on_edit(self.selected()),
+            Event::RowDblClick(row) => self.on_edit(Some(row)),
+            Event::Command(ID_CANCEL_EDIT) => {
+                self.end_edit();
+                self.info.set_text(HINT);
+            }
+            Event::Command(ID_USE_DRAFT) => self.on_draft(),
             Event::Command(ID_TOGGLE) => self.on_toggle(),
             Event::Command(ID_TOGGLE_AUTO) => self.on_toggle_auto(),
             Event::Command(ID_REMOVE) => self.on_remove(),
@@ -277,14 +373,14 @@ impl Handler for RulesDialog {
     }
 }
 
-/// Open the modeless rules editor owned by `owner`.
-pub fn open(owner: Wnd, settings: Rc<RefCell<Settings>>) -> WinResult<Wnd> {
+/// Open the modeless rules editor owned by the main window.
+pub fn open(main: Wnd, settings: Rc<RefCell<Settings>>, draft: Draft) -> WinResult<Wnd> {
     let cfg = WindowCfg {
         class_name: "WinAffinRulesWindow",
         title: "Auto-Hide Rules",
         width: 600,
         height: 450,
-        owner: Some(owner),
+        owner: Some(main),
     };
-    win32_ui::spawn(cfg, move |hwnd| RulesDialog::new(hwnd, settings))
+    win32_ui::spawn(cfg, move |win| RulesDialog::new(win, main, settings, draft))
 }

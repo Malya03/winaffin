@@ -30,7 +30,8 @@ result is a single self-contained `.exe`.
 - **Global hotkey** (`Ctrl+Shift+H` by default) to hide / unhide the window you are currently using.
 - **Hotkey feedback** — a small toast or a border around the window shows what the hotkey did. Both
   are themselves excluded from capture, and can be turned off.
-- **Context menu** in the window list with Hide, Unhide and Hide Process.
+- **Context menu** in the window list with Hide, Unhide and Hide Process. Right-clicking the
+  Window or Process column also offers a new auto-hide rule for that title or process.
 - **Settings window** to change or disable the hotkey, choose its feedback and pick the
   notification colors and the row highlight colors for the dark and the light theme.
 - **System tray** — minimize to the notification area and restore from it.
@@ -101,7 +102,8 @@ cargo test
    hidden since winaffin started. Windows that other programs hide themselves are left alone.
    Auto-hide rules skip a window you unhid until you press **Refresh**.
 4. Use **Auto-Hide Rules** to add regex rules that hide matching windows automatically, and
-   **Watchdog** to keep them hidden over time.
+   **Watchdog** to keep them hidden over time. Double-click a rule, or select it and click
+   **Edit**, to change it.
 5. Press `Ctrl+Shift+H` (change it in **Settings...**) to hide or unhide the active window.
    **Hide to Tray** sends winaffin to the tray; click its icon to bring it back.
 

@@ -352,6 +352,20 @@ impl Settings {
         self.rules.iter().filter(|r| r.enabled).count()
     }
 
+    /// Replace a rule but keep it enabled or disabled as it was; false if nothing
+    /// changed.
+    pub fn replace_rule(&mut self, i: usize, mut rule: AutoHideRule) -> bool {
+        let Some(old) = self.rules.get_mut(i) else { return false };
+        if (old.target, &old.pattern, old.auto_unhide)
+            == (rule.target, &rule.pattern, rule.auto_unhide)
+        {
+            return false;
+        }
+        rule.enabled = old.enabled;
+        *old = rule;
+        true
+    }
+
     /// None if no enabled rule matches the window, else whether one of those
     /// that do asks to unhide it once its title changes.
     pub fn rule_match(&self, title: &str, process: &str) -> Option<bool> {
@@ -459,6 +473,20 @@ mod tests {
             assert_eq!(fs::read(&bad).unwrap(), broken);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_rule_keeps_its_place_and_enabled_state() {
+        let rule = |pattern: &str, auto| AutoHideRule::new(RuleTarget::Window, pattern.into(), auto);
+        let mut s = Settings { rules: vec![rule("a", false), rule("b", false)], ..Settings::default() };
+        assert_eq!(s.rule_match("a", ""), Some(false)); // compiles the old pattern
+        assert!(!s.replace_rule(0, rule("a", false)) && !s.replace_rule(2, rule("c", false)));
+
+        assert!(s.replace_rule(0, rule("c", true)));
+        assert_eq!((s.rule_match("a", ""), s.rule_match("c", "")), (None, Some(true)));
+        s.rules[1].enabled = false;
+        assert!(s.replace_rule(1, rule("d", false)));
+        assert!(!s.rules[1].enabled && s.rules[1].pattern == "d" && s.rules.len() == 2);
     }
 
     #[test]
